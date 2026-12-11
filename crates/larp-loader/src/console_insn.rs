@@ -730,7 +730,7 @@ fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
 /// caching modifier aside; a guard page is not). Asks Windows only when the
 /// thread remembers no such region.
 #[cfg(windows)]
-fn writable_end(at: u64) -> Option<u64> {
+pub(crate) fn writable_end(at: u64) -> Option<u64> {
     let remembered = REGIONS.try_with(|r| {
         let mut regions = r.get();
         let end = regions.find(at);
@@ -1119,6 +1119,19 @@ fn patch_zero_loop_sites(
     Ok(sites.len())
 }
 
+/// A section's byte range inside an image of `size_of_image` bytes: its
+/// offset (the section's RVA) and length (its virtual size), clamped so the
+/// whole range lies inside the image; `None` when the section starts outside
+/// it. The image header's `SizeOfImage` covers the whole mapping, so a
+/// section whose virtual size runs past it (a malformed or truncated image)
+/// must not be read beyond.
+fn section_extent(size_of_image: u64, rva: u64, virtual_size: u64) -> Option<(u64, u64)> {
+    if rva >= size_of_image {
+        return None;
+    }
+    Some((rva, virtual_size.min(size_of_image - rva)))
+}
+
 /// On hosts without native `CLZERO`, rewrites every `clzero` zeroing loop in
 /// executable sections of the freshly mapped image into a `call` to a native
 /// register-preserving zeroing thunk, eliminating `#UD` VEH traps.
@@ -1139,16 +1152,28 @@ pub(crate) unsafe fn patch_clzero_loops(
         return Ok(0);
     }
     let mut section_sites: Vec<(usize, usize, Vec<(usize, usize, u8)>)> = Vec::new();
+    let size_of_image = u64::from(info.size_of_image);
     for section in info
         .sections
         .iter()
         .filter(|s| s.characteristics & SCN_MEM_EXECUTE != 0)
     {
-        let start = base + section.rva as usize;
-        let len = section.virtual_size as usize;
+        let Some((off, len)) = section_extent(
+            size_of_image,
+            u64::from(section.rva),
+            u64::from(section.virtual_size),
+        ) else {
+            continue;
+        };
+        let len = len as usize;
+        let Some(start) = base.checked_add(off as usize) else {
+            continue;
+        };
         if len < 12 {
             continue;
         }
+        // SAFETY: `start..start+len` lies inside the mapped image, whose size
+        // is `size_of_image`, and no title code is running in it yet.
         let code = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
         let sites = find_zero_loops(code, start);
         if !sites.is_empty() {
@@ -1367,5 +1392,18 @@ mod clzero_patch_tests {
             }
         }
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn section_extent_clamps_to_size_of_image() {
+        // A normal section: offset and length unchanged.
+        assert_eq!(section_extent(0x10_0000, 0x2000, 0x4000), Some((0x2000, 0x4000)));
+        // Virtual size runs past the image: length is clamped to what is left.
+        assert_eq!(section_extent(0x10_0000, 0x8_0000, 0x10_0000), Some((0x8_0000, 0x8_0000)));
+        // A section starting at or past the end of the image is skipped.
+        assert_eq!(section_extent(0x10_0000, 0x10_0000, 0x100), None);
+        assert_eq!(section_extent(0x10_0000, 0x20_0000, 0x100), None);
+        // An empty or zero-sized image has no sections.
+        assert_eq!(section_extent(0, 0, 0x100), None);
     }
 }

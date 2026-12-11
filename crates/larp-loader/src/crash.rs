@@ -29,6 +29,9 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
 pub(crate) const MAX_FRAMES: usize = 40;
+/// Bytes of the faulting instruction copied for decoding: the longest
+/// instruction is 15 bytes; the rest leave room for the `clwb` loop scan.
+const MAX_INSN: usize = 32;
 
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -137,18 +140,27 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
         if record.ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
             return false;
         }
-        let code = context.Rip as *const u8;
-        match code.cast::<[u8; 3]>().read_unaligned() {
-            [0x0f, 0x01, 0xfc] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
+        // Only the bytes inside the faulting instruction's page are copied:
+        // the next page may not be mapped, and reading it here would fault
+        // inside the handler.
+        let (bytes, n) = page_bytes(context.Rip as usize);
+        match &bytes[..n] {
+            [0x0f, 0x01, 0xfc] => {
+                let line = context.Rax & !63;
+                let Some(end) = crate::console_insn::writable_end(line) else {
+                    return false;
+                };
+                if end < line.saturating_add(64) {
+                    return false;
+                }
+                // SAFETY: the whole 64-byte line lies in a region Windows
+                // said is writable (lines are aligned, regions are whole
+                // pages).
+                (line as usize as *mut u8).write_bytes(0, 64);
+            }
             [0x0f, 0x01, 0xfa] => {}
             [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
             _ => {
-                // Only bytes inside the faulting instruction's page are read: the next page may
-                // not be mapped.
-                let room = 0x1000 - (context.Rip as usize & 0xfff);
-                let mut bytes = [0u8; 32];
-                let n = room.min(bytes.len());
-                std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
                 if let Some(pass) = clwb_loop(&bytes[..n]) {
                     // A whole write-back loop in one exception (see `clwb_loop`).
                     let limit = *gpr(context, pass.limit);
@@ -170,7 +182,8 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     context.Rip += len as u64;
                     return true;
                 }
-                let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
+                let Some(len) = sse4a(&bytes[..n], &mut context.Anonymous.FltSave.XmmRegisters)
+                else {
                     return false;
                 };
                 context.Rip += len as u64;
@@ -180,6 +193,20 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
         context.Rip += 3;
     }
     true
+}
+
+/// The bytes at `at` inside its page, at most `MAX_INSN` of them, and how
+/// many were copied: the next page may not be mapped.
+///
+/// # Safety
+/// `at`'s page is readable.
+unsafe fn page_bytes(at: usize) -> ([u8; MAX_INSN], usize) {
+    let n = (0x1000 - (at & 0xfff)).min(MAX_INSN);
+    let mut bytes = [0u8; MAX_INSN];
+    // SAFETY: `n` bytes from `at` stay inside its page, which the caller
+    // says is readable.
+    unsafe { std::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), n) };
+    (bytes, n)
 }
 
 /// `clwb m8` (`66 [rex] 0f ae /6`, a memory operand), which Intel CPUs before
@@ -302,28 +329,28 @@ fn cmp_flags(a: u64, b: u64) -> u32 {
 const CMP_FLAGS: u32 = 0x8d5;
 
 /// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
-/// the saved XMM registers; returns the instruction's length.
-unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
-    // SAFETY: the caller's code bytes are readable up to the instruction's end.
-    let b = |i: usize| unsafe { code.add(i).read() };
-    let prefix = b(0);
-    let (rex, at) = if b(1) & 0xf0 == 0x40 {
-        (b(1), 2)
+/// the saved XMM registers; returns the instruction's length. Reads no
+/// further than the caller's buffer, which holds only the faulting page.
+fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
+    let b = |i: usize| code.get(i).copied();
+    let prefix = b(0)?;
+    let (rex, at) = if b(1)? & 0xf0 == 0x40 {
+        (b(1)?, 2)
     } else {
         (0, 1)
     };
-    if !matches!(prefix, 0x66 | 0xf2) || b(at) != 0x0f || !matches!(b(at + 1), 0x78 | 0x79) {
+    if !matches!(prefix, 0x66 | 0xf2) || b(at)? != 0x0f || !matches!(b(at + 1)?, 0x78 | 0x79) {
         return None;
     }
-    let modrm = b(at + 2);
+    let modrm = b(at + 2)?;
     if modrm >> 6 != 3 {
         return None;
     }
     let dst = usize::from((modrm >> 3) & 7 | (rex & 4) << 1);
     let src = usize::from(modrm & 7 | (rex & 1) << 3);
-    let immediate = b(at + 1) == 0x78;
+    let immediate = b(at + 1)? == 0x78;
     let (fields, len) = if immediate {
-        ((b(at + 3), b(at + 4)), at + 5)
+        ((b(at + 3)?, b(at + 4)?), at + 5)
     } else {
         // extrq reads its fields from src's low half, insertq from its high.
         let f = if prefix == 0x66 { xmm[src].Low } else { xmm[src].High as u64 };
@@ -392,6 +419,37 @@ unsafe fn instruction_bytes(at: usize) -> String {
     let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, n) };
     let hex: Vec<_> = bytes.iter().map(|b| format!("{b:02x}")).collect();
     hex.join(" ")
+}
+
+/// Whether Windows says every byte of `at..at+len` is committed and readable
+/// (no guard page, not `PAGE_NOACCESS`): the reads below then cannot fault.
+fn readable_range(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    let mut at = at;
+    while at < end {
+        // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid; VirtualQuery
+        // reads the address space's bookkeeping, not `at` itself.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if n == 0
+            || info.RegionSize == 0
+            || info.State != MEM_COMMIT
+            || info.Protect & PAGE_GUARD != 0
+            || info.Protect & 0xff == PAGE_NOACCESS
+        {
+            return false;
+        }
+        let Some(next) = (info.BaseAddress as usize).checked_add(info.RegionSize) else {
+            return false;
+        };
+        at = next;
+    }
+    true
 }
 
 /// MSVC's code for a C++ `throw`, and its magic first parameter.
@@ -511,10 +569,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             // SAFETY: the array has the title's slot; its block, if the
             // thread has one, is larger than the words read.
             let block = if array == 0 { 0 } else { unsafe { ((array + index as usize * 8) as *const usize).read() } };
-            if block != 0 {
-                // SAFETY: as above.
+            if let Some(at) = block.checked_add(0x180).filter(|_| block != 0)
+                && readable_range(at, 0x1D0 - 0x180)
+            {
+                // SAFETY: Windows says the whole range is committed and
+                // readable.
                 let words: Vec<String> =
-                    (0x180..0x1D0).step_by(8).map(|at| format!("{:#x}", unsafe { ((block + at) as *const u64).read() })).collect();
+                    (0..(0x1D0 - 0x180)).step_by(8).map(|off| format!("{:#x}", unsafe { ((at + off) as *const u64).read() })).collect();
                 line(format!("  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}", words.join(" ")));
                 #[cfg(feature = "diagnostics")]
                 line(crate::tls_watch::at_assertion(block));
@@ -546,6 +607,15 @@ pub(crate) fn unwind(context: CONTEXT) -> Vec<u64> {
 #[repr(C, align(16))]
 pub(crate) struct Aligned16(pub(crate) CONTEXT);
 
+/// The address eight bytes above `rsp`, when `rsp..rsp+8` lies inside the
+/// thread's stack `low..high`: a wrapped or non-canonical value is rejected
+/// before anything is read through it.
+fn stack_slot(rsp: usize, low: usize, high: usize) -> Option<usize> {
+    const USER_MAX: usize = 1 << 63;
+    let end = rsp.checked_add(8)?;
+    (rsp >= low && end <= high && rsp < USER_MAX && end <= USER_MAX).then_some(end)
+}
+
 /// [`unwind`] for any thread of the process, its stack being `low..high`;
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
 /// has that capacity (another thread may be suspended holding the heap).
@@ -559,16 +629,16 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     while frames.len() < MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        let Some(sp) = stack_slot(rsp, low, high) else {
             break;
-        }
+        };
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
         if entry.is_null() {
-            // SAFETY: `rsp` is inside this thread's stack.
+            // SAFETY: `rsp..rsp+8` is inside this thread's stack.
             context.Rip = unsafe { (rsp as *const u64).read() };
-            context.Rsp += 8;
+            context.Rsp = sp as u64;
         } else {
             let (mut data, mut frame) = (null_mut(), 0);
             // SAFETY: `entry` belongs to `image`; the context is our copy.
@@ -657,5 +727,37 @@ fn memory_at(address: usize) -> String {
     match module_of(address) {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_slot_rejects_wrap_and_out_of_stack() {
+        // Inside the stack: the address above the slot.
+        assert_eq!(stack_slot(0x1000, 0x1000, 0x2000), Some(0x1008));
+        // The slot may end exactly at the stack top.
+        assert_eq!(stack_slot(0x1FF8, 0x1000, 0x2000), Some(0x2000));
+        // Below or straddling the top.
+        assert_eq!(stack_slot(0x0FF8, 0x1000, 0x2000), None);
+        assert_eq!(stack_slot(0x1FF9, 0x1000, 0x2000), None);
+        // Wrapped and non-canonical values are rejected before any read.
+        assert_eq!(stack_slot(usize::MAX - 3, 0, usize::MAX), None);
+        assert_eq!(stack_slot(1 << 63, 0, usize::MAX), None);
+    }
+
+    #[test]
+    fn page_bytes_copies_only_the_readable_page() {
+        // `buf` lives on this thread's readable stack page; the helper must
+        // copy at most `room` bytes and never step past that page.
+        let buf = [0xA5u8; MAX_INSN];
+        let at = buf.as_ptr() as usize;
+        let (bytes, n) = unsafe { page_bytes(at) };
+        let room = (0x1000 - (at & 0xfff)).min(MAX_INSN);
+        assert_eq!(n, room);
+        assert_eq!(&bytes[..n], &buf[..n]);
+        assert!(bytes[n..].iter().all(|&b| b == 0));
     }
 }
