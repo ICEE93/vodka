@@ -71,7 +71,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 4;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -471,8 +471,12 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// and the bytes between them. Four parts hold the final gather at every
+/// render size the layer gives: 8 groups for each 16x16 tile are 153,920 at
+/// 2960x1664 and 259,200 at 3840x2160, and a record over what the parts
+/// hold runs its first 65,535 groups alone (the clamp), so the tiles after
+/// them keep what they showed before.
+pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -850,6 +854,57 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::{PART, SPLIT, SOURCE};
+
+    /// The groups in x of the records the clamp writes in parts for a
+    /// dispatch of `given` groups (one in y and z), as `SOURCE` makes
+    /// them: the request whole while the parts hold it, its first
+    /// [`PART`] groups over that.
+    fn parts(given: u32) -> [u32; SPLIT as usize] {
+        let x = if given <= SPLIT * PART { given } else { given.min(PART) };
+        std::array::from_fn(|part| x.saturating_sub(part as u32 * PART).min(PART))
+    }
+
+    #[test]
+    fn shader_splits_as_the_host_executes() {
+        // The shader has the count of parts and the size of one as its own
+        // text; the host executes `SPLIT` records of at most `PART` groups.
+        assert!(SOURCE.contains(&format!("static const uint SPLIT = {SPLIT};")));
+        assert!(SOURCE.contains(&format!("given.x <= SPLIT * {PART}u")));
+        assert!(SOURCE.contains(&format!("min(groups.x - before, {PART}u)")));
+    }
+
+    #[test]
+    fn parts_hold_the_final_gather_at_every_render_size() {
+        // 8 groups for each 16x16 tile: 115,200, 153,920 and 259,200, and
+        // at the ultrawide outputs the title renders whole, 154,800 and
+        // 230,400.
+        for (width, height) in [(2560, 1440), (2960, 1664), (3840, 2160), (3440, 1440), (5120, 1440)] {
+            let groups = (width / 16) * (height / 16) * 8;
+            assert!(groups <= SPLIT * PART, "{width}x{height}: {groups} groups");
+        }
+    }
+
+    #[test]
+    fn every_group_runs_once_while_the_parts_hold_the_dispatch() {
+        // Around what two parts held (131,070), the final gather at
+        // 2960x1664 and 3840x2160, and the most the parts hold.
+        for given in [0, 1, PART, PART + 1, 131_070, 131_071, 153_920, 259_200, SPLIT * PART] {
+            let parts = parts(given);
+            assert_eq!(parts.iter().sum::<u32>(), given);
+            assert!(parts.iter().all(|&x| x <= PART));
+            // Each part starts where the one before it ends: none follows
+            // a part that is not full.
+            assert!(parts.windows(2).all(|pair| pair[1] == 0 || pair[0] == PART), "{given}: {parts:?}");
+        }
+        // Over what the parts hold, the first runs alone.
+        let parts = parts(SPLIT * PART + 1);
+        assert_eq!((parts[0], parts[1..].iter().sum::<u32>()), (PART, 0));
     }
 }
 
