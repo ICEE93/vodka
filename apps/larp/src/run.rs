@@ -267,9 +267,14 @@ pub fn run(
     larp_hle::mouselook::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
+    // Task-graph join wake (byte-verified retail build only; LARP_JOIN_WAKE=0 disables).
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { larp_hle::joinwake::install(&hash, image.base()) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
+    // SysDependency job futex (byte-checked; LARP_JOB_FUTEX=0 disables).
+    crate::hooks::job_futex(image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
