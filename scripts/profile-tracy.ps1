@@ -30,6 +30,10 @@ Set `LARP_PIPELINE_WAIT_MS` for this run (0-5000; the default is 500).
 .PARAMETER FrameSpinUs
 Set `LARP_FRAME_SPIN_US` for this run (0-5000; the default is 1500).
 
+.PARAMETER KeepDrawn
+Set `LARP_KEEP_DRAWN_PIPELINES` for this run (0 to disable, or a number up
+to 16384). The default is 2048 with 16 GB of RAM or less, 4096 above.
+
 .PARAMETER Open
 Open the saved trace in the Tracy profiler when the capture ends.
 
@@ -77,6 +81,7 @@ param(
     [switch]$Fine,
     [int]$PipelineWaitMs = -1,
     [int]$FrameSpinUs = -1,
+    [int]$KeepDrawn = -1,
     [switch]$Open,
     [switch]$StopGameAfter,
     [switch]$DryRun
@@ -209,6 +214,7 @@ if ($MakeHere -ge 0) { $envs['LARP_MAKE_HERE'] = [string]$MakeHere }
 if ($Fine) { $envs['LARP_TRACY_FINE'] = '1' }
 if ($PipelineWaitMs -ge 0) { $envs['LARP_PIPELINE_WAIT_MS'] = [string]$PipelineWaitMs }
 if ($FrameSpinUs -ge 0) { $envs['LARP_FRAME_SPIN_US'] = [string]$FrameSpinUs }
+if ($KeepDrawn -ge 0) { $envs['LARP_KEEP_DRAWN_PIPELINES'] = [string]$KeepDrawn }
 
 $gameArgs = @('run', (Quote-Arg $gameExe), '--execute', '--console', $launch.console)
 if ($null -ne $launch.streamBudget) { $gameArgs += @('--stream-budget', [string]$launch.streamBudget) }
