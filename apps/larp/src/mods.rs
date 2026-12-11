@@ -152,6 +152,12 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
         return;
     };
     let started = larp_ultrawide::start_at(dir, game_dir.map(Path::to_path_buf), custom);
+    if custom.is_none()
+        && started.patching
+        && let (Some(res), Some(ui)) = (started.res, started.ui)
+    {
+        let _ = TOGGLED.set((res, ui));
+    }
     if started.patching && started.res.is_some() {
         // Asked at the title's first settings apply: whether the patches went
         // in, which the output size and the back-buffer budget follow.
@@ -171,6 +177,16 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
             started.ini.display()
         ),
     }
+}
+
+/// The output and UI size of the Ultrawide toggle's patches (not the 16:10
+/// path's, which leaves the capacities to this layer), when it set one.
+static TOGGLED: std::sync::OnceLock<((u32, u32), (u32, u32))> = std::sync::OnceLock::new();
+
+/// [`TOGGLED`]: the title draws at that output, whatever its settings say,
+/// once the patches are in (`larp_ultrawide::settle`).
+pub fn toggled_ultrawide() -> Option<((u32, u32), (u32, u32))> {
+    TOGGLED.get().copied()
 }
 
 /// The Resolution option's size (`LARP_RESOLUTION`) when the title's own

@@ -377,64 +377,125 @@ pub fn capacities(blake3_hex: &str, base: usize) {
 // nearest of its listed modes).
 fn backbuffer_budget(c: &larp_game::hooks::Capacities, base: usize) {
     let sites = c.backbuffer_budget;
-    if let Some((w, h)) = budget_now(larp_hle::settings::output_size()) {
-        patch_backbuffer_budget(&sites, base, w, h);
+    let ultrawide = crate::mods::toggled_ultrawide();
+    if let Some(output) = budget_now(larp_hle::settings::output_size(), ultrawide.is_some()) {
+        patch_backbuffer_budget(&sites, base, budget_sizes(output, None), false);
     }
-    larp_hle::settings::on_output(move |w, h| patch_backbuffer_budget(&sites, base, w, h));
+    larp_hle::settings::on_output(move |w, h| {
+        // Asked here, where the 16:10 path asks it: the title has not made its
+        // back buffers yet, and a block larger than the use is fine only with
+        // the patches in (their skip of the leftover check, title+0x247AF2B).
+        let ultrawide = ultrawide.filter(|_| larp_ultrawide::settle());
+        let sizes = budget_sizes((w, h), ultrawide);
+        patch_backbuffer_budget(&sites, base, sizes, ultrawide.is_some());
+    });
 }
 
 /// The output size to budget for before the title runs: the environment's,
 /// when the title lists it. A size it does not list (16:10) is the run's
 /// only if `larp-ultrawide`'s any-resolution patches went in, which the
 /// first settings apply settles (`larp_hle::settings` `ui_layout`: the
-/// listed size inside it otherwise), so its budget waits for that.
-fn budget_now(output: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    output.filter(|&(w, h)| larp_game::settings::title_lists(w, h))
+/// listed size inside it otherwise), so its budget waits for that; so does
+/// any size with the Ultrawide toggle's patches asked for (`ultrawide`),
+/// whose output then takes the title's place.
+fn budget_now(output: Option<(u32, u32)>, ultrawide: bool) -> Option<(u32, u32)> {
+    output.filter(|&(w, h)| !ultrawide && larp_game::settings::title_lists(w, h))
+}
+
+/// The sizes the block holds two back buffers of: the output and the UI
+/// plane (`None` where `ui_layout` turns it off: the title's output at 4K).
+/// `output` is the title's; with the Ultrawide toggle's patches in
+/// (`ultrawide`: their output and UI size) the title draws at their output
+/// instead, and the UI plane is the larger of their UI and [`ui_plane`]'s
+/// size each way (3840x2160 at least, as `ui_layout` asks for).
+///
+/// [`ui_plane`]: larp_game::settings::ui_plane
+fn budget_sizes(
+    output: (u32, u32),
+    ultrawide: Option<((u32, u32), (u32, u32))>,
+) -> ((u32, u32), Option<(u32, u32)>) {
+    let (out, ui) = match ultrawide {
+        Some((res, (ui_w, ui_h))) => {
+            let (w, h) = larp_game::settings::ui_plane(res.0, res.1);
+            (res, (ui_w.max(w), ui_h.max(h)))
+        }
+        None => (output, larp_game::settings::ui_plane(output.0, output.1)),
+    };
+    (out, (output != (3840, 2160)).then_some(ui))
 }
 
 /// The budget for a `w` x `h` output (`None` before the size is known).
+#[cfg(test)]
 fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
+    block_for(budget_sizes((w, h), None))
+}
+
+/// The block for two back buffers of the output's size and two of the UI
+/// plane's ([`budget_sizes`]).
+fn block_for(((w, h), ui): ((u32, u32), Option<(u32, u32)>)) -> Option<u32> {
     if w == 0 || h == 0 {
         return None;
     }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
-    // At 4K `ui_layout` turns the UI plane off: the output's set only. Else
-    // it is 3840x2160, or, for a size the title does not list (16:10), up
-    // to larp-ultrawide's UI size (its Series S target); a block larger than
-    // the use is fine there, as its patches skip the leftover check
-    // (title+0x247AF2B).
-    let ui_plane = if (w, h) == (3840, 2160) {
-        0
-    } else {
-        let (ui_w, ui_h) = larp_game::settings::ui_plane(w, h);
-        2 * surface(ui_w, ui_h)
-    };
+    // The UI plane is 3840x2160, or, for a size the title does not list
+    // (16:10, ultrawide), up to larp-ultrawide's UI size (its Series S
+    // target); a block larger than the use is fine there, as its patches
+    // skip the leftover check (title+0x247AF2B).
+    let ui_plane = ui.map_or(0, |(ui_w, ui_h)| 2 * surface(ui_w, ui_h));
     u32::try_from((ui_plane + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
 }
 
-/// The back-buffer block's budget patched for a `w` x `h` output, once a run.
-fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h: u32) {
+/// What a budget site is expected to hold and is given: its stock size,
+/// made `want`; with the Ultrawide toggle's patches in, the size they left
+/// there (`theirs`: they grow the Series S one, and the Series X one past
+/// a 4K output's pixels) made `want` if smaller, else left (`None`).
+fn site_budget(stock: u32, want: u32, theirs: Option<u32>) -> Option<(u32, u32)> {
+    match theirs {
+        None => Some((stock, want)),
+        Some(theirs) => (theirs < want).then_some((theirs, want)),
+    }
+}
+
+/// The back-buffer block's budget patched for `sizes` ([`budget_sizes`]),
+/// once a run; `grow`: over larp-ultrawide's sizes ([`site_budget`]).
+fn patch_backbuffer_budget(
+    sites: &[(usize, u8, u32); 2],
+    base: usize,
+    sizes: ((u32, u32), Option<(u32, u32)>),
+    grow: bool,
+) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let Some(size) = backbuffer_budget_for(w, h) else { return };
+    let Some(size) = block_for(sizes) else { return };
     if DONE.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut patched = 0;
+    let (mut patched, mut kept) = (0, 0);
     for &(rva, opcode, stock) in sites {
         let code = |n: u32| {
             let mut code = [opcode; 5];
             code[1..].copy_from_slice(&n.to_le_bytes());
             code
         };
+        // SAFETY: the instruction's immediate, in the image mapped at `base`;
+        // larp-ultrawide's patcher is done (`grow` is its settle's answer).
+        let theirs = grow.then(|| unsafe { ((base + rva + 1) as *const u32).read_unaligned() });
+        let Some((old, new)) = site_budget(stock, size, theirs) else {
+            kept += 1;
+            continue;
+        };
         // SAFETY: the table is for this exact image, mapped at `base`; the
-        // stock bytes are compared before the write; the back buffers'
+        // expected bytes are compared before the write; the back buffers'
         // creation, the only code that runs these, has not run yet.
-        match unsafe { larp_loader::patch(base + rva, &code(stock), &code(size)) } {
+        match unsafe { larp_loader::patch(base + rva, &code(old), &code(new)) } {
             Ok(()) => patched += 1,
             Err(e) => tracing::warn!("hook: back-buffer budget at title+{rva:#x} not patched: {e}"),
         }
     }
-    tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output (the UI plane at 4K), {patched} of 2 budgets patched");
+    let ((w, h), ui) = sizes;
+    let ui = ui.map_or("off".to_owned(), |(w, h)| format!("at {w}x{h}"));
+    tracing::info!(
+        "hook: back-buffer block of {size:#x} bytes for a {w}x{h} output (the UI plane {ui}), {patched} of 2 budgets patched, {kept} larger already"
+    );
 }
 
 /// The title's functions as they were, for the detours below, and where
@@ -2771,18 +2832,18 @@ pub fn population(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod backbuffer_budget_tests {
-    use super::{backbuffer_budget_for, budget_now};
+    use super::{backbuffer_budget_for, block_for, budget_now, budget_sizes, site_budget};
 
     #[test]
     fn only_listed_sizes_are_budgeted_before_the_title_runs() {
         // Listed: the environment's size is the run's.
-        assert_eq!(budget_now(Some((1920, 1080))), Some((1920, 1080)));
-        assert_eq!(budget_now(Some((3840, 2160))), Some((3840, 2160)));
+        assert_eq!(budget_now(Some((1920, 1080)), false), Some((1920, 1080)));
+        assert_eq!(budget_now(Some((3840, 2160)), false), Some((3840, 2160)));
         // 16:10: waits for the first settings apply, which takes 2560x1440
         // when the any-resolution patches did not go in.
-        assert_eq!(budget_now(Some((2560, 1600))), None);
-        assert_eq!(budget_now(Some((3840, 2400))), None);
-        assert_eq!(budget_now(None), None);
+        assert_eq!(budget_now(Some((2560, 1600)), false), None);
+        assert_eq!(budget_now(Some((3840, 2400)), false), None);
+        assert_eq!(budget_now(None, false), None);
     }
 
     #[test]
@@ -2802,6 +2863,74 @@ mod backbuffer_budget_tests {
         assert_eq!(backbuffer_budget_for(2560, 1600), Some(0x0680_0000));
         assert_eq!(backbuffer_budget_for(1920, 1200), Some(0x05A0_0000));
         assert_eq!(backbuffer_budget_for(3840, 2400), Some(0x0900_0000));
+    }
+
+    /// Two back buffers of `out` and two of `ui` (64 KiB tiles of 128x128).
+    fn need(out: (u32, u32), ui: (u32, u32)) -> u32 {
+        let surface = |(w, h): (u32, u32)| w.div_ceil(128) * h.div_ceil(128) * 0x10000;
+        2 * surface(out) + 2 * surface(ui)
+    }
+
+    #[test]
+    fn the_ultrawide_toggle_budgets_for_its_output_not_the_environments() {
+        // Issue #299: Series X, LARP_RESOLUTION=2560x1440, the toggle's patches
+        // at the monitor's size. The budget waits for the first settings apply.
+        assert_eq!(budget_now(Some((2560, 1440)), true), None);
+        for res in [(2560, 1080), (3440, 1440), (5120, 2160)] {
+            let ui = larp_ultrawide::ui_size(res);
+            let got = block_for(budget_sizes((2560, 1440), Some((res, ui)))).unwrap();
+            assert!(got >= need(res, ui), "{res:?} with a {ui:?} UI: {got:#x}");
+        }
+        // 3440x1440 with its 5160x2160 UI: 128 MiB, not 2560x1440's 94 MiB.
+        let uw = ((3440, 1440), (5160, 2160));
+        assert_eq!(
+            block_for(budget_sizes((2560, 1440), Some(uw))),
+            Some(0x0800_0000)
+        );
+        // hud_scale under 1 grows the UI; over 1 it stays at 4K proportions.
+        let small_hud = ((3440, 1440), (6450, 2700));
+        let got = block_for(budget_sizes((2560, 1440), Some(small_hud))).unwrap();
+        assert!(got >= need(small_hud.0, small_hud.1), "{got:#x}");
+        let large_hud = ((3440, 1440), (4128, 1728));
+        assert_eq!(
+            block_for(budget_sizes((2560, 1440), Some(large_hud))),
+            Some(0x0800_0000)
+        );
+    }
+
+    #[test]
+    fn budgets_without_the_ultrawide_toggle_or_at_a_listed_size_are_as_before() {
+        assert_eq!(budget_now(Some((2560, 1440)), false), Some((2560, 1440)));
+        assert_eq!(
+            block_for(budget_sizes((2560, 1440), None)),
+            Some(0x05E0_0000)
+        );
+        // The toggle left on at a 16:9 monitor: the same block as without it.
+        for (w, h) in larp_game::settings::TITLE_SIZES {
+            let ultrawide = ((w, h), larp_ultrawide::ui_size((w, h)));
+            let got = block_for(budget_sizes((w, h), Some(ultrawide)));
+            assert_eq!(got, backbuffer_budget_for(w, h), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn the_ultrawide_toggles_sizes_are_grown_never_shrunk() {
+        // Stock bytes expected without the toggle's patches.
+        assert_eq!(
+            site_budget(0x0400_0000, 0x0800_0000, None),
+            Some((0x0400_0000, 0x0800_0000))
+        );
+        // Series X as larp-ultrawide left it: stock at 3440x1440, two output
+        // buffers past 4K's pixels (5120x2160: 0x5660000); both grown.
+        let x = site_budget(0x0400_0000, 0x0800_0000, Some(0x0400_0000));
+        assert_eq!(x, Some((0x0400_0000, 0x0800_0000)));
+        let x = site_budget(0x0400_0000, 0x0AA0_0000, Some(0x0566_0000));
+        assert_eq!(x, Some((0x0566_0000, 0x0AA0_0000)));
+        // Series S as larp-ultrawide grew it (3440x1440: 0xba40000): kept.
+        assert_eq!(
+            site_budget(0x0520_0000, 0x0800_0000, Some(0x0BA4_0000)),
+            None
+        );
     }
 
     #[test]

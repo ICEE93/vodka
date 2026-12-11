@@ -29,6 +29,8 @@ fn set_env(k: &str, v: &str) {
 pub struct Started {
     /// The resolution the title is patched for, when one is set (res_x/res_y or auto_res).
     pub res: Option<(u32, u32)>,
+    /// The size the UI is laid out at for `res` (hud_scale included), when one is set.
+    pub ui: Option<(u32, u32)>,
     /// True when any memory patch was asked for (and the patcher thread started).
     pub patching: bool,
     /// The options file.
@@ -80,7 +82,7 @@ pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, hosted: Option<(u32, u3
             .spawn(move || window::borderless_watcher(mode, res))
             .ok();
     }
-    Started { res: o.res, patching, ini: dir.join("uw-options.ini") }
+    Started { res: o.res, ui: patches::ui_size(&o), patching, ini: dir.join("uw-options.ini") }
 }
 
 /// VODKA: whether the patches [`start_at`] asked for are in the game, for
