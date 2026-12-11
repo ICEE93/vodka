@@ -55,7 +55,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 50] = [
+const RUNTIME_ONLY: [&str; 61] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -85,6 +85,17 @@ const RUNTIME_ONLY: [&str; 50] = [
     "LARP_MOUSE_RAW_THREAD",
     "LARP_HEAP_PASS_ON_SUBMIT",
     "LARP_FRAME_SPIN_US",
+    "LARP_DSP_REVERB",
+    "LARP_CONTROLS",
+    "LARP_PROMPTS",
+    "LARP_MOUSE_CAMERA",
+    "LARP_KEYBOARD_DRIVING",
+    "LARP_VEHICLE_AUTO_CENTER",
+    "LARP_KEPT_FLOOR_MB",
+    "LARP_JOIN_WAKE",
+    "LARP_JOIN_WAKE_MS",
+    "LARP_JOB_FUTEX",
+    "LARP_MAKE_HERE",
     // Worker counts, queue choice, streaming and presentation: none of them
     // reaches a pipeline's description.
     "LARP_PIPELINE_WORKERS",
@@ -748,6 +759,39 @@ mod tests {
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
+    }
+
+    #[test]
+    fn changing_runtime_knobs_reuses_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for (key, value) in [
+            ("LARP_TRACY_FINE", "1"),
+            ("LARP_TRACY_WAIT", "10"),
+            ("LARP_DSP_REVERB", "0"),
+            ("LARP_SUBRENDER_WORKERS", "6"),
+            ("LARP_CONTROLS", "mnk"),
+            ("LARP_CONTROLS", "pad"),
+            ("LARP_PROMPTS", "keys"),
+            ("LARP_PROMPTS", "xbox"),
+            ("LARP_PROMPTS", "playstation"),
+            ("LARP_MOUSE_CAMERA", "direct"),
+            ("LARP_KEYBOARD_DRIVING", "1"),
+            ("LARP_VEHICLE_AUTO_CENTER", "0"),
+            ("LARP_INPUT_SCRIPT", "C:/runs/a/input.route"),
+            ("Larp_Input_Script", ""),
+        ] {
+            let mut recording = base.clone();
+            recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            let entries = decode(&bytes, &recording.identity())
+                .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+        let mut longer = base.clone();
+        longer
+            .env
+            .extend(blob_env([(OsString::from("LARP_INPUT_SCRIPT_2"), OsString::from("x"))].into_iter()));
+        assert!(decode(&bytes, &longer.identity()).is_none(), "a longer name changes the identity");
     }
 
     fn name(n: u8) -> [u8; 16] {

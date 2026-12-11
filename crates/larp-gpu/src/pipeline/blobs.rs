@@ -73,24 +73,274 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 
 /// The entries' folder: one of its own with the GPU capture library in
 /// the process, which the host takes no other run's pipelines with
-/// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
-/// made for ([`vkd3d_host`]).
+/// (`crate::pix`), under vkd3d-proton one for each host the blobs are
+/// made for ([`vkd3d_host`]), and on Windows one scoped by adapter and
+/// driver version (adopting a matching legacy `blobs/` cache in place).
 fn entries() -> Option<&'static Path> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(dir) = ENTRIES.get() {
+        return Some(dir.as_path());
+    }
     let dir = DIR.get()?;
-    Some(
-        ENTRIES
-            .get_or_init(|| {
-                if crate::pix::capturing() {
-                    dir.join("blobs-pix")
-                } else if let Some(host) = vkd3d_host() {
-                    dir.join(format!("blobs-{host}"))
-                } else {
-                    dir.join("blobs")
+    if crate::pix::capturing() {
+        return Some(ENTRIES.get_or_init(|| dir.join("blobs-pix")).as_path());
+    }
+    if crate::host::on_wine() {
+        return Some(
+            ENTRIES
+                .get_or_init(|| match vkd3d_host() {
+                    Some(host) => dir.join(format!("blobs-{host}")),
+                    None => dir.join("blobs"),
+                })
+                .as_path(),
+        );
+    }
+    let Some(win) = windows_host() else {
+        return Some(ENTRIES.get_or_init(|| dir.join("blobs")).as_path());
+    };
+    Some(ENTRIES.get_or_init(|| resolve_windows_entries(dir, &win)).as_path())
+}
+
+const INTEL_VENDOR: u32 = 0x8086;
+const DRIVER_MARKER: &str = ".driver";
+// Intel D3D12 GetCachedBlob() payload starts at file offset `HEADER` (0x20):
+// payload +0x10 (file +0x30) holds the u64 LE driver build (e.g. 9175 = 0x23d7),
+// payload +0x24 (file +0x44) holds PCI vendor ID, and +0x28 (file +0x48) device ID.
+const INTEL_BLOB_BUILD_OFFSET: usize = HEADER + 0x10;
+const INTEL_BLOB_VENDOR_OFFSET: usize = HEADER + 0x24;
+const INTEL_BLOB_DEVICE_OFFSET: usize = HEADER + 0x28;
+const INTEL_BLOB_PEEK_LEN: usize = INTEL_BLOB_DEVICE_OFFSET + 4;
+const LEGACY_PEEK_MAX_SAMPLES: usize = 16;
+const LEGACY_PEEK_PER_SHARD: usize = 2;
+
+struct WindowsHost {
+    vendor: u32,
+    device: u32,
+    driver: String,
+}
+
+impl WindowsHost {
+    fn tag(&self) -> String {
+        format!("{:04x}-{:04x}-{}", self.vendor, self.device, self.driver)
+    }
+
+    fn driver_build(&self) -> Option<u64> {
+        self.driver.rsplit('.').next()?.parse::<u64>().ok()
+    }
+}
+
+fn windows_host() -> Option<WindowsHost> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter3, IDXGIDevice, IDXGIFactory4,
+    };
+    use windows::core::Interface as _;
+    if crate::host::on_wine() {
+        return None;
+    }
+    let host = crate::host::host()?;
+    // SAFETY: `host.device` is a live D3D12 device.
+    let luid = unsafe { host.device.GetAdapterLuid() };
+    let adapter = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) }
+        .and_then(|factory| unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter3>(luid) })
+        .ok()?;
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    let Ok(umd_ver) = (unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }) else {
+        return None;
+    };
+    if umd_ver == 0 {
+        return None;
+    }
+    let v = umd_ver as u64;
+    let driver = format!(
+        "{}.{}.{}.{}",
+        (v >> 48) & 0xFFFF,
+        (v >> 32) & 0xFFFF,
+        (v >> 16) & 0xFFFF,
+        v & 0xFFFF
+    );
+    Some(WindowsHost {
+        vendor: desc.VendorId,
+        device: desc.DeviceId,
+        driver,
+    })
+}
+
+enum LegacyProbe {
+    Empty,
+    Adopt,
+    Mismatch(String),
+}
+
+fn read_prefix(path: &Path, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = file.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+fn peek_legacy_blobs(legacy: &Path, host: &WindowsHost) -> LegacyProbe {
+    let Ok(entries) = std::fs::read_dir(legacy) else {
+        return LegacyProbe::Empty;
+    };
+    let mut shards: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if name.len() == 2
+                && name.bytes().all(|b| b.is_ascii_hexdigit())
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+            {
+                Some(entry.path())
+            } else {
+                None
+            }
+        })
+        .collect();
+    shards.sort();
+
+    let mut saw_any_blob = false;
+    let mut matching = 0usize;
+    let mut mismatching = 0usize;
+    let mut best_mismatch: Option<(u32, u32, u64)> = None;
+    let mut buf = [0u8; INTEL_BLOB_PEEK_LEN];
+
+    'outer: for shard in shards {
+        let Ok(files) = std::fs::read_dir(shard) else {
+            continue;
+        };
+        let mut shard_samples = 0usize;
+        for entry in files.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "tmp") {
+                continue;
+            }
+            let Ok(n) = read_prefix(&path, &mut buf) else {
+                continue;
+            };
+            if n < HEADER || &buf[..8] != TAG {
+                continue;
+            }
+            saw_any_blob = true;
+            shard_samples += 1;
+            if host.vendor != INTEL_VENDOR {
+                return LegacyProbe::Adopt;
+            }
+            if n == INTEL_BLOB_PEEK_LEN {
+                let build = u64::from_le_bytes(
+                    buf[INTEL_BLOB_BUILD_OFFSET..INTEL_BLOB_BUILD_OFFSET + 8].try_into().unwrap(),
+                );
+                let vid = u32::from_le_bytes(
+                    buf[INTEL_BLOB_VENDOR_OFFSET..INTEL_BLOB_VENDOR_OFFSET + 4].try_into().unwrap(),
+                );
+                let did = u32::from_le_bytes(
+                    buf[INTEL_BLOB_DEVICE_OFFSET..INTEL_BLOB_DEVICE_OFFSET + 4].try_into().unwrap(),
+                );
+                if vid == INTEL_VENDOR && build > 0 && build <= u64::from(u16::MAX) {
+                    if vid == host.vendor && did == host.device && host.driver_build() == Some(build) {
+                        matching += 1;
+                    } else {
+                        mismatching += 1;
+                        if best_mismatch.is_none_or(|(_, _, prev)| build > prev) {
+                            best_mismatch = Some((vid, did, build));
+                        }
+                    }
+                    if matching + mismatching >= LEGACY_PEEK_MAX_SAMPLES {
+                        break 'outer;
+                    }
                 }
-            })
-            .as_path(),
-    )
+            }
+            if shard_samples >= LEGACY_PEEK_PER_SHARD {
+                break;
+            }
+        }
+    }
+
+    if !saw_any_blob {
+        LegacyProbe::Empty
+    } else if matching + mismatching == 0 || (matching > 0 && matching >= mismatching) {
+        LegacyProbe::Adopt
+    } else if let Some((vid, did, build)) = best_mismatch {
+        LegacyProbe::Mismatch(format!("{vid:04x}-{did:04x}-build{build}"))
+    } else {
+        LegacyProbe::Adopt
+    }
+}
+
+fn write_driver_marker(legacy: &Path, marker: &Path, tag: &str) {
+    let tmp = legacy.join(".driver.tmp");
+    if std::fs::write(&tmp, format!("{tag}\n")).is_ok()
+        && std::fs::rename(&tmp, marker).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn resolve_windows_entries(dir: &Path, host: &WindowsHost) -> PathBuf {
+    let tag = host.tag();
+    let legacy = dir.join("blobs");
+    let marker = legacy.join(DRIVER_MARKER);
+    let scoped = dir.join(format!("blobs-{tag}"));
+
+    if legacy.is_dir() {
+        if let Ok(text) = std::fs::read_to_string(&marker) {
+            let recorded = text.trim();
+            if recorded == tag {
+                tracing::info!(
+                    folder = "blobs",
+                    driver = %tag,
+                    "pipeline blobs: using legacy cache matching current driver/adapter"
+                );
+                return legacy;
+            }
+            tracing::info!(
+                folder = %format!("blobs-{tag}"),
+                current = %tag,
+                legacy_driver = %recorded,
+                "pipeline blobs: isolating new-driver entries from legacy `blobs` so warm and deferred compute compile fresh blobs"
+            );
+            return scoped;
+        }
+
+        match peek_legacy_blobs(&legacy, host) {
+            LegacyProbe::Adopt => {
+                write_driver_marker(&legacy, &marker, &tag);
+                tracing::info!(
+                    folder = "blobs",
+                    driver = %tag,
+                    "pipeline blobs: adopted legacy `blobs` cache for current driver/adapter and wrote .driver marker"
+                );
+                return legacy;
+            }
+            LegacyProbe::Mismatch(found) => {
+                tracing::info!(
+                    folder = %format!("blobs-{tag}"),
+                    current = %tag,
+                    legacy_blobs = %found,
+                    "pipeline blobs: isolating new-driver entries from stale legacy `blobs` so warm and deferred compute compile fresh blobs"
+                );
+                return scoped;
+            }
+            LegacyProbe::Empty => {}
+        }
+    }
+
+    tracing::info!(
+        folder = %format!("blobs-{tag}"),
+        driver = %tag,
+        "pipeline blobs: using driver-scoped cache directory"
+    );
+    scoped
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -1392,5 +1642,174 @@ mod tests {
         assert!(stopped, "the writer stops once its senders are gone");
         assert_eq!(gate.queued(), 0);
         assert!(peak.load(Relaxed) <= 8 * 1024, "never more queued than the cap");
+    }
+
+    fn on_disk_in(dir: &Path, name: &str) -> bool {
+        std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.len() > HEADER as u64)
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "larp-blobs-test-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_intel_blob(blobs_dir: &Path, name: &str, vendor: u32, device: u32, build: u64) {
+        let mut payload = vec![0u8; 0x38];
+        payload[0x10..0x18].copy_from_slice(&build.to_le_bytes());
+        payload[0x24..0x28].copy_from_slice(&vendor.to_le_bytes());
+        payload[0x28..0x2c].copy_from_slice(&device.to_le_bytes());
+        let path = path_of(blobs_dir, name);
+        std::fs::create_dir_all(path.parent().unwrap()).expect("create shard dir");
+        let mut file_bytes = Vec::with_capacity(HEADER + payload.len());
+        file_bytes.extend_from_slice(&header(&payload));
+        file_bytes.extend_from_slice(&payload);
+        std::fs::write(&path, file_bytes).expect("write test blob");
+    }
+
+    fn intel_host(driver: &str) -> WindowsHost {
+        WindowsHost {
+            vendor: 0x8086,
+            device: 0xe20b,
+            driver: driver.to_owned(),
+        }
+    }
+
+    #[test]
+    fn legacy_intel_9175_blobs_adopted_without_invalidation() {
+        let root = TempDir::new("adopt-9175");
+        let legacy = root.0.join("blobs");
+        let key_9150 = "00aabbccddeeff001122334455667788";
+        let key_9175 = "01aabbccddeeff001122334455667788";
+        write_intel_blob(&legacy, key_9150, 0x8086, 0xe20b, 9150);
+        write_intel_blob(&legacy, key_9175, 0x8086, 0xe20b, 9175);
+
+        let host = intel_host("32.0.101.9175");
+        let resolved = resolve_windows_entries(&root.0, &host);
+        assert_eq!(resolved, legacy);
+        assert!(on_disk_in(&resolved, key_9175));
+        let marker = std::fs::read_to_string(legacy.join(DRIVER_MARKER)).expect(".driver marker written");
+        assert_eq!(marker.trim(), "8086-e20b-32.0.101.9175");
+    }
+
+    #[test]
+    fn driver_upgrade_routes_to_versioned_dir_and_misses_stale_blobs() {
+        let root_a = TempDir::new("upgrade-marked");
+        let legacy_a = root_a.0.join("blobs");
+        let key = "ab000000000000000000000000000001";
+        write_intel_blob(&legacy_a, key, 0x8086, 0xe20b, 9175);
+        assert_eq!(resolve_windows_entries(&root_a.0, &intel_host("32.0.101.9175")), legacy_a);
+
+        let upgraded = resolve_windows_entries(&root_a.0, &intel_host("32.0.101.9261"));
+        assert_eq!(upgraded, root_a.0.join("blobs-8086-e20b-32.0.101.9261"));
+        assert!(!on_disk_in(&upgraded, key));
+        assert_eq!(
+            std::fs::read_to_string(legacy_a.join(DRIVER_MARKER)).unwrap().trim(),
+            "8086-e20b-32.0.101.9175"
+        );
+
+        let root_b = TempDir::new("upgrade-unmarked");
+        let legacy_b = root_b.0.join("blobs");
+        write_intel_blob(&legacy_b, key, 0x8086, 0xe20b, 9175);
+        let upgraded_b = resolve_windows_entries(&root_b.0, &intel_host("32.0.101.9261"));
+        assert_eq!(upgraded_b, root_b.0.join("blobs-8086-e20b-32.0.101.9261"));
+        assert!(!on_disk_in(&upgraded_b, key));
+        assert!(!legacy_b.join(DRIVER_MARKER).exists(), "must not stamp .9261 onto legacy .9175 cache");
+    }
+
+    #[test]
+    fn driver_rollback_to_9175_finds_preserved_blobs() {
+        let root = TempDir::new("rollback");
+        let legacy = root.0.join("blobs");
+        let key_9175 = "cd000000000000000000000000000002";
+        write_intel_blob(&legacy, key_9175, 0x8086, 0xe20b, 9175);
+
+        let dir_9261 = resolve_windows_entries(&root.0, &intel_host("32.0.101.9261"));
+        assert_eq!(dir_9261, root.0.join("blobs-8086-e20b-32.0.101.9261"));
+        let key_9261 = "ef000000000000000000000000000003";
+        write_intel_blob(&dir_9261, key_9261, 0x8086, 0xe20b, 9261);
+
+        let dir_9175 = resolve_windows_entries(&root.0, &intel_host("32.0.101.9175"));
+        assert_eq!(dir_9175, legacy);
+        assert!(on_disk_in(&dir_9175, key_9175));
+        assert!(!on_disk_in(&dir_9175, key_9261));
+    }
+
+    #[test]
+    fn fresh_cache_uses_driver_scoped_dir() {
+        let root = TempDir::new("fresh");
+        let resolved = resolve_windows_entries(&root.0, &intel_host("32.0.101.9261"));
+        assert_eq!(resolved, root.0.join("blobs-8086-e20b-32.0.101.9261"));
+    }
+
+    #[test]
+    fn non_intel_legacy_blobs_adopted_and_isolated_on_upgrade() {
+        let root = TempDir::new("non-intel");
+        let legacy = root.0.join("blobs");
+        let key = "12000000000000000000000000000004";
+        write_intel_blob(&legacy, key, 0x1002, 0x7550, 0);
+
+        let amd_old = WindowsHost {
+            vendor: 0x1002,
+            device: 0x7550,
+            driver: "32.0.21045.29003".to_owned(),
+        };
+        assert_eq!(resolve_windows_entries(&root.0, &amd_old), legacy);
+        assert_eq!(
+            std::fs::read_to_string(legacy.join(DRIVER_MARKER)).unwrap().trim(),
+            "1002-7550-32.0.21045.29003"
+        );
+
+        let amd_new = WindowsHost {
+            vendor: 0x1002,
+            device: 0x7550,
+            driver: "32.0.32029.2010".to_owned(),
+        };
+        let upgraded = resolve_windows_entries(&root.0, &amd_new);
+        assert_eq!(upgraded, root.0.join("blobs-1002-7550-32.0.32029.2010"));
+        assert!(!on_disk_in(&upgraded, key));
+    }
+
+    #[test]
+    fn mixed_stale_legacy_blobs_with_few_new_driver_blobs_isolate() {
+        let root = TempDir::new("mixed-stale");
+        let legacy = root.0.join("blobs");
+        let stale_keys = [
+            "00000000000000000000000000000001",
+            "01000000000000000000000000000002",
+            "02000000000000000000000000000003",
+            "03000000000000000000000000000004",
+            "04000000000000000000000000000005",
+            "05000000000000000000000000000006",
+        ];
+        for key in stale_keys {
+            write_intel_blob(&legacy, key, 0x8086, 0xe20b, 9175);
+        }
+        write_intel_blob(&legacy, "0000000000000000000000000000000a", 0x8086, 0xe20b, 9261);
+        write_intel_blob(&legacy, "0600000000000000000000000000000b", 0x8086, 0xe20b, 9261);
+
+        let resolved = resolve_windows_entries(&root.0, &intel_host("32.0.101.9261"));
+        assert_eq!(resolved, root.0.join("blobs-8086-e20b-32.0.101.9261"));
+        assert!(
+            !legacy.join(DRIVER_MARKER).exists(),
+            "must not stamp .9261 onto legacy .9175 cache when stale blobs dominate"
+        );
+        assert!(!on_disk_in(&resolved, stale_keys[0]));
     }
 }
