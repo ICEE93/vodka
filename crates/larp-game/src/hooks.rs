@@ -344,6 +344,55 @@ pub struct Capacities {
     pub backbuffer_budget: [(usize, u8, u32); 2],
 }
 
+/// The title's 16-bit range allocator (node array at `+0x908F020`, 20-byte
+/// nodes), whose two defects end long sessions (issue #344, larpcity/larp
+/// #395): the slot ensure reads a slot's two sizes outside the allocator's
+/// lock and only then runs helpers that each lock around themselves, so two
+/// workers can both pass the size test on one slot and overwrite a live
+/// node (the free lists take a cycle a walker spins on, or a link becomes
+/// -1); and `is_free_node` accepts -1 as an index, which the merge then
+/// scales by the node's 20 bytes into a write far outside the array
+/// (`+0x2626911`). Ported from larpcity/larp #709 (by deebsy, itself from
+/// VIctory-xmem's `range_allocator.rs`, lobomfz/VIctory-xmem#466 by
+/// vMohammad24, GPL-3.0-or-later): same sites, same mechanism, placed by
+/// `apps/larp` `hooks.rs` `range_allocator`.
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    /// `slot_ensure(this, size, slot) -> usize` (`+0xBC0380`, `.pdata`
+    /// `0xBC0380..0xBC0442`, one caller at `+0x82CD41`): reads slot A's and
+    /// slot B's sizes, then frees and allocates on whichever is short
+    /// (`+0xBC04D0`/`+0xBC0530`, `+0xBC05B0`/`+0xBC0670`), and ends in a
+    /// tail call (`+0xBC0750`) that reads the slot again. Wrapped whole so
+    /// the read, the four helper calls and the tail call are one step under
+    /// the allocator's lock.
+    pub slot_ensure: Function,
+    /// Offset in the image of the allocator's recursive critical section:
+    /// the lock object, its lock entry (`+0x4B40`, which counts its owner's
+    /// re-entries) and its unlock entry (`+0x4D9DAB0`); the same two
+    /// entries as the stream pager's ([`StreamPager::lock_fn`]). The
+    /// helpers the slot ensure calls take the same object, so the wrapper's
+    /// lock nests.
+    pub lock_object: usize,
+    pub lock: usize,
+    pub unlock: usize,
+    /// `is_free_node`'s head check (`+0xAD52DB`, `cmp word [head_a], cx`
+    /// then a short `je` at `+0xAD52E2`), `je` -> `jbe`: the two list heads
+    /// are the array's last two nodes (`capacity-2`, `capacity-1`), so
+    /// "from the lower head up" is exactly the out-of-range half, -1
+    /// (`0xFFFF`) included, and every legal node index means what it did.
+    pub is_free_node_head: Load,
+    /// Offsets in the image of the allocator's globals: the node array's
+    /// capacity (u32, `+0x908F01C`), the free-range watermark (u16,
+    /// `+0x908F02E`) and the two reserved list heads (u16,
+    /// `+0x908F030`/`+0x908F032`), which the init at `+0x5BA9270` sets to
+    /// the capacity's last two nodes. Logged once at the first slot ensure,
+    /// to see on the running image that they are what the patch assumes.
+    pub capacity: usize,
+    pub watermark: usize,
+    pub head_a: usize,
+    pub head_b: usize,
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -1176,6 +1225,10 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
+    /// The title's 16-bit range allocator: its slot ensure wrapped in the
+    /// allocator's own lock, and its free-node check made to reject the -1
+    /// link (issue #344, `apps/larp` `hooks.rs` `range_allocator`).
+    pub range_allocator: Option<RangeAllocator>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1633,6 +1686,27 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x247_40EC, [0x4C, 0x8D, 0x1D]),
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
+    }),
+    // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
+    range_allocator: Some(RangeAllocator {
+        slot_ensure: Function {
+            rva: 0xBC_0380,
+            entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7],
+            rip_relative: &[],
+        },
+        lock_object: 0x76B_8E70,
+        lock: 0x4B40,
+        unlock: 0x4D9_DAB0,
+        // cmp word [908F030h], cx; je short (the free node's head check).
+        is_free_node_head: Load {
+            rva: 0xAD_52DB,
+            old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
+            new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+        },
+        capacity: 0x908_F01C,
+        watermark: 0x908_F02E,
+        head_a: 0x908_F030,
+        head_b: 0x908_F032,
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
@@ -2342,5 +2416,61 @@ mod tests {
             .expect("1.0.2.1 turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    fn range_allocator() -> RangeAllocator {
+        hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.range_allocator)
+            .expect("the build's range allocator entry")
+    }
+
+    /// The free-node patch changes one byte of the check, the short `je` at
+    /// `+0xAD52E2` to a `jbe`: same length, same target, so the free set
+    /// only ever narrows; and the compare before it reads the lower list
+    /// head (issue #344, larpcity/larp #709).
+    #[test]
+    fn the_free_node_check_rejects_the_negative_index() {
+        let r = range_allocator();
+        let p = r.is_free_node_head;
+        assert_eq!(p.old.len(), p.new.len());
+        assert_eq!(p.old[..3], [0x66, 0x39, 0x0D], "cmp word [rip+disp32], cx");
+        assert_eq!(p.old[7], 0x74, "je short");
+        assert_eq!(p.new[7], 0x76, "jbe short");
+        assert_eq!(p.rva + 7, 0xAD_52E2, "the one byte changed");
+        assert_eq!(p.old[..7], p.new[..7], "the compare is as it was");
+        assert_eq!(p.old[8], p.new[8], "the same target");
+        assert_eq!(p.old.iter().zip(p.new).filter(|(old, new)| old != new).count(), 1);
+        let disp = i32::from_le_bytes(p.old[3..7].try_into().unwrap()) as isize;
+        assert_eq!((p.rva + 7).wrapping_add_signed(disp), r.head_a, "the compare reads the lower head");
+    }
+
+    /// The slot ensure's prologue is whole instructions that fit a detour's
+    /// displacement (5 to 19 bytes) and hold no RIP-relative operand, so the
+    /// detour can move it to its copy (`larp_loader::detour`).
+    #[test]
+    fn the_slot_ensure_prologue_fits_a_detour() {
+        let f = range_allocator().slot_ensure;
+        assert_eq!(f.rva, 0xBC_0380);
+        assert_eq!(f.entry.len(), 15);
+        assert!((5..=19).contains(&f.entry.len()));
+        assert!(f.rip_relative.is_empty());
+    }
+
+    /// The allocator's globals sit where the init reads and writes them: the
+    /// capacity's dword, then the watermark and the two heads as u16s, two
+    /// bytes apart (their values are `capacity-2`/`capacity-1`, adjacent,
+    /// which is what the `jbe` relies on). Its lock is the title's
+    /// recursive critical section the stream pager takes too.
+    #[test]
+    fn the_allocator_geometry_is_the_one_the_init_sets() {
+        let r = range_allocator();
+        assert_eq!(r.watermark, r.capacity + 0x12);
+        assert_eq!(r.head_a, r.capacity + 0x14);
+        assert_eq!(r.head_b, r.capacity + 0x16);
+        assert_eq!(r.head_b - r.head_a, 2);
+        let pager = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.stream_pager)
+            .expect("the build's stream pager entry");
+        assert_eq!((r.lock, r.unlock), (pager.lock_fn, pager.unlock_fn));
     }
 }
