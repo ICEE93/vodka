@@ -1627,18 +1627,29 @@ fn vkd3d_reports_faults() -> Option<String> {
         .then_some(config)
 }
 
+static HOST: OnceLock<Option<Host>> = OnceLock::new();
+
+/// The published host, for work that cannot be the first to create it.
+pub(crate) fn host_if_initialized() -> Option<&'static Host> {
+    HOST.get()?.as_ref()
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    static HOST: OnceLock<Option<Host>> = OnceLock::new();
-    HOST.get_or_init(|| match create() {
+    let host = HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
             None
         }
     })
-    .as_ref()
+    .as_ref();
+    // The worker's first jobs need the host and its budget already published.
+    if host.is_some() {
+        crate::ahead::start_once();
+    }
+    host
 }
 
 fn create() -> windows::core::Result<Host> {
@@ -13608,6 +13619,14 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
     }
 }
 
+fn map_upload(buffer: ID3D12Resource, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let mut data = std::ptr::null_mut();
+    // SAFETY: a live upload buffer, mapped whole.
+    unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+    note_buffer("upload", &buffer, size);
+    Some((buffer, data.cast()))
+}
+
 impl Host {
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need, counted in `pool`
@@ -13669,27 +13688,41 @@ impl Host {
         }
     }
 
+    /// [`Host::upload_buffer`] in upload heaps there are only. A refused
+    /// placement or mapping is `Failed` so the worker can back off.
+    #[track_caller]
+    pub(crate) fn upload_buffer_existing(&self, pool: Pool, size: u64) -> crate::heaps::Existing<(ID3D12Resource, *mut u8)> {
+        use crate::heaps::Existing;
+        let (buffer, data) = match crate::heaps::upload_buffer_existing(
+            &self.device, pool, size, |buffer| map_upload(buffer, size),
+        ) {
+            Existing::Placed(mapped) => mapped,
+            Existing::NoRoom => return Existing::NoRoom,
+            Existing::Failed => return Existing::Failed,
+        };
+        MADE[0].fetch_add(1, Ordering::Relaxed);
+        MADE[1].fetch_add(size, Ordering::Relaxed);
+        Existing::Placed((buffer, data))
+    }
+
     /// A buffer in the upload heap, mapped for writing, counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn upload_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.upload_buffer_claimed(pool, size, None)
+    }
+
+    #[track_caller]
+    pub(crate) fn upload_buffer_claimed(
+        &self, pool: Pool, size: u64, claim: Option<&crate::heaps::UploadClaim>,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         // A piece of a heap of ours (`crate::heaps`): the CPU fills what it
         // sends, so what the piece held before does not matter.
-        if let Some(buffer) = crate::heaps::buffer(
-            &self.device,
-            crate::heaps::Kind::Upload,
-            pool,
-            size,
-            D3D12_RESOURCE_STATE_GENERIC_READ,
-            D3D12_RESOURCE_FLAG_NONE,
-        ) {
-            let mut data = std::ptr::null_mut();
-            // SAFETY: a live upload buffer, mapped whole.
-            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
-                note_buffer("upload", &buffer, size);
-                return Some((buffer, data.cast()));
+        if let Some(buffer) = crate::heaps::upload_buffer(&self.device, pool, size, claim) {
+            if let Some(mapped) = map_upload(buffer, size) {
+                return Some(mapped);
             }
         }
         crate::made::at("upload buffer", size);
@@ -13991,6 +14024,7 @@ impl Meter {
                 at(&steps, 1.0),
             );
         }
+        crate::ahead::line();
         times.clear();
         self.intervals = times;
     }
@@ -15294,7 +15328,10 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
-                tracing::warn!(error = %e, from, size, "host buffers: no unordered-access buffer placed in its heap");
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(error = %e, from, size, "host buffers: no unordered-access buffer placed in its heap (said once)")
+                });
                 None
             }
         }

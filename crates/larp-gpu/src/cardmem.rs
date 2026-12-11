@@ -148,32 +148,53 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    /// Allowed since the last look; the next one sees these bytes in the use.
     placed: u64,
+    /// Reservations still being made, held across looks.
+    in_flight: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
+impl Look {
+    fn commit(&mut self, bytes: u64) {
+        self.in_flight -= bytes;
+        self.placed = self.placed.saturating_add(bytes);
+    }
+
+    fn cancel(&mut self, bytes: u64) {
+        self.in_flight -= bytes;
+    }
+}
+
+static LOOK: Mutex<Look> =
+    Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0, in_flight: 0 });
+
+fn lock_look() -> std::sync::MutexGuard<'static, Look> {
+    LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
 fn look() -> (Option<Figures>, u64) {
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut l);
+    let Some(host) = crate::host::host() else { return (None, 0) };
+    let mut l = lock_look();
+    refresh_look(&mut l, host);
     (l.figures, l.heaps)
 }
 
-fn refresh_look(l: &mut Look) {
+fn refresh_look(l: &mut Look, host: &crate::host::Host) {
     let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return;
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    // A new look sees completed placements. It may miss bytes still being made.
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -249,14 +270,74 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut look);
-    let Some(f) = look.figures else { return true };
-    if bytes > placement_room_since(f, look.placed, upscaler_on()) {
-        return false;
+    let Some(host) = crate::host::host() else { return true };
+    let mut look = lock_look();
+    refresh_look(&mut look, host);
+    !matches!(admit(&mut look, bytes, false, upscaler_on()), Admit::Refused)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Admit {
+    Granted,
+    Refused,
+    NoFigures,
+}
+
+/// Checks and charges under one hold of `LOOK`. Both ordinary copies and
+/// heaps being made count against the room the card has for copies.
+fn admit(look: &mut Look, bytes: u64, reserve: bool, upscaler: bool) -> Admit {
+    let Some(f) = look.figures else { return Admit::NoFigures };
+    if bytes > placement_room_since(f, look.placed.saturating_add(look.in_flight), upscaler) {
+        return Admit::Refused;
     }
-    look.placed += bytes;
-    true
+    if reserve {
+        look.in_flight += bytes;
+    } else {
+        look.placed += bytes;
+    }
+    Admit::Granted
+}
+
+pub(crate) enum Reserve {
+    Granted(Reservation),
+    Refused,
+    NoFigures,
+}
+
+/// Room for a heap of copies, charged while the worker makes it. Without
+/// figures the worker makes no optional heap.
+pub(crate) fn reserve(bytes: u64) -> Reserve {
+    let Some(host) = crate::host::host_if_initialized() else { return Reserve::NoFigures };
+    let mut look = lock_look();
+    refresh_look(&mut look, host);
+    match admit(&mut look, bytes, true, upscaler_on()) {
+        Admit::Granted => Reserve::Granted(Reservation { bytes }),
+        Admit::Refused => Reserve::Refused,
+        Admit::NoFigures => Reserve::NoFigures,
+    }
+}
+
+/// A heap's bytes held against the card's room for copies until the heap is
+/// installed or the reservation is let go. The driver call holds no `LOOK`.
+#[must_use]
+pub(crate) struct Reservation {
+    bytes: u64,
+}
+
+impl Reservation {
+    pub(crate) fn commit(mut self) {
+        lock_look().commit(self.bytes);
+        self.bytes = 0;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            lock_look().cancel(self.bytes);
+            crate::ahead::count(crate::ahead::counter::COPY_CANCELLED);
+        }
+    }
 }
 
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
@@ -288,9 +369,10 @@ fn upscaler_on() -> bool {
 }
 
 fn placement_room() -> u64 {
-    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut look);
-    look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
+    let Some(host) = crate::host::host() else { return 0 };
+    let mut look = lock_look();
+    refresh_look(&mut look, host);
+    look.figures.map_or(0, |f| placement_room_since(f, look.placed.saturating_add(look.in_flight), upscaler_on()))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -318,11 +400,26 @@ pub(crate) fn share_pool() -> bool {
 /// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
 /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
 pub(crate) fn tight_budget() -> bool {
+    known_tight_budget().unwrap_or(false)
+}
+
+fn known_tight_budget() -> Option<bool> {
     static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match TIGHT.get() {
-        Some(&tight) => tight,
-        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+        Some(&tight) => Some(tight),
+        None => figures().map(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
     }
+}
+
+/// Slab growth can proceed after an owned copy's miss even without budget
+/// figures. In that case use the adapter's size, and cap growth if that
+/// too is unknown. Only the budget figure is cached as a classification.
+pub(crate) fn tight_copy_budget() -> bool {
+    tight_for_copies(known_tight_budget(), || crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory()))
+}
+
+fn tight_for_copies(tight: Option<bool>, dedicated_bytes: impl FnOnce() -> u64) -> bool {
+    tight.unwrap_or_else(|| dedicated_bytes() < SHARE_UNDER)
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -377,7 +474,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+    let heaps = crate::ahead::texture_blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} blocks ({} MB pooled), {} MB in heaps of one texture",
             mb(pooled),
@@ -409,6 +506,53 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn copy_budget() -> Look {
+        let figures = Some(Figures { budget: 1000 << 20, system: 1000 << 20, used: 700 << 20 });
+        Look { frame: 0, at: None, figures, heaps: 0, placed: 0, in_flight: 0 }
+    }
+
+    #[test]
+    fn copies_use_adapter_size_until_the_budget_is_known() {
+        assert!(tight_for_copies(None, || 8 << 30));
+        assert!(tight_for_copies(None, || 0));
+        assert!(!tight_for_copies(None, || SHARE_UNDER));
+        assert!(!tight_for_copies(None, || 32 << 30));
+        assert!(tight_for_copies(Some(true), || unreachable!()));
+        assert!(!tight_for_copies(Some(false), || unreachable!()));
+    }
+
+    #[test]
+    fn no_figures_admit_nothing_to_reserve() {
+        let mut look = copy_budget();
+        look.figures = None;
+        assert_eq!(admit(&mut look, 16 << 20, true, false), Admit::NoFigures);
+        assert_eq!(look.in_flight, 0);
+    }
+
+    #[test]
+    fn placements_and_reservations_charge_the_same_room() {
+        let mut look = copy_budget();
+        assert_eq!(admit(&mut look, 84 << 20, false, false), Admit::Granted);
+        assert_eq!(admit(&mut look, 16 << 20, true, false), Admit::Granted);
+        assert_eq!(admit(&mut look, 1, true, false), Admit::Refused);
+        assert_eq!(admit(&mut look, 1, false, false), Admit::Refused);
+    }
+
+    #[test]
+    fn reservations_can_be_committed_or_cancelled_independently() {
+        let mut look = copy_budget();
+        assert_eq!(admit(&mut look, 16 << 20, false, false), Admit::Granted);
+        assert_eq!(admit(&mut look, 16 << 20, true, false), Admit::Granted);
+        assert_eq!(admit(&mut look, 32 << 20, true, false), Admit::Granted);
+        look.placed = 0; // A new look sees the first placement in the system's use.
+        look.figures.as_mut().unwrap().used += 16 << 20;
+        assert_eq!(admit(&mut look, 37 << 20, false, false), Admit::Refused);
+        look.commit(16 << 20);
+        look.cancel(32 << 20);
+        assert_eq!((look.placed, look.in_flight), (16 << 20, 0));
+        assert_eq!(admit(&mut look, 68 << 20, true, false), Admit::Granted);
+    }
 
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.

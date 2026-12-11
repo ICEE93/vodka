@@ -49,10 +49,10 @@ pub(crate) fn log(frames: f64) {
             format!("{what} at {} {:.2} ({:.0} KiB each)", short(at), *n as f64 / frames, *b as f64 / (*n).max(1) as f64 / 1024.0)
         })
         .collect();
-    let [placed, given, lost, heaps, released] = crate::heaps::counts();
+    let [placed, given, refused, heaps, released] = crate::heaps::counts();
     tracing::debug!(
         "host objects made a frame: {:.1} ({:.2} MB) at {} places: {}; buffers placed in heaps of ours since the start: \
-         {placed} ({given} given back, {lost} whose piece is lost), in {heaps} heaps ({released} released since the start)",
+         {placed} ({given} given back, {refused} lifetime tags refused), in {heaps} heaps ({released} released since the start)",
         all as f64 / frames,
         bytes as f64 / frames / 1e6,
         sites.len(),

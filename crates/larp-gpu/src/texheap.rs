@@ -56,8 +56,11 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
-    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut [u64; POOLS], bytes: *mut [u64; POOLS]);
 }
+
+/// The texture pools in the shim, including the extra texture heap tiers.
+pub(crate) const POOLS: usize = 5;
 
 /// Top-tier block sizes. Keep the branch's compact mode below a 10 GiB local budget.
 const BLOCK: u64 = 64 << 20;
@@ -166,8 +169,14 @@ pub(crate) fn texture(
         return None;
     }
     match how & 3 {
-        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
-        2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
+        1 => {
+            crate::cardmem::add(crate::cardmem::PAST_TARGET, 1);
+            crate::ahead::count(crate::ahead::counter::TEX_PAST_TARGET);
+        }
+        2 => {
+            crate::cardmem::add(crate::cardmem::OWN_HEAP, 1);
+            crate::ahead::count(crate::ahead::counter::TEX_OWN_HEAP);
+        }
         _ => {}
     }
     crate::cardmem::add(crate::cardmem::PLACED, 1);
@@ -194,18 +203,14 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     Some([heaps, taken])
 }
 
-/// The pools' heaps, their count and bytes, and the bytes of all the
-/// allocator's heaps (the rest are heaps of one texture); `None` before
-/// the first texture. A pass over the heaps: for a line, not a frame.
-pub(crate) fn blocks() -> Option<[u64; 3]> {
+/// The count and bytes of each pool's heaps. The worker samples them
+/// because the shim visits each pool under its lock.
+pub(crate) fn pool_blocks() -> Option<[[u64; 2]; POOLS]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
-    // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe {
-        larp_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled);
-        larp_d3d12ma_bytes(allocator.raw, &mut all, &mut taken);
-    }
-    Some([count, pooled, all])
+    let (mut count, mut bytes) = ([0; POOLS], [0; POOLS]);
+    // SAFETY: the allocator lives for the run and the shim writes five entries to each array.
+    unsafe { larp_d3d12ma_blocks(allocator.raw, &mut count, &mut bytes) };
+    Some(std::array::from_fn(|i| [count[i], bytes[i]]))
 }
 
 #[cfg(test)]

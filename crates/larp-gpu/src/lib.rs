@@ -28,6 +28,8 @@ mod cullfirst;
 pub mod nvprofile;
 mod pix;
 mod made;
+mod ahead;
+mod perf_flags;
 mod heaps;
 mod sparse;
 pub mod cardmem;

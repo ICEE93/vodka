@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1182,6 +1182,10 @@ struct Arena {
     data: *mut u8,
     used: u64,
 }
+// SAFETY: the mapping is process memory written only by the holder of the cut (as `Queue`'s,
+// which holds one). An arena is only moved between threads (made on one, installed by another),
+// never shared: it is not `Sync`.
+unsafe impl Send for Arena {}
 
 #[derive(Default)]
 struct Queue {
@@ -1197,6 +1201,8 @@ struct Queue {
     /// Upload bytes waiting.
     bytes: u64,
     arena: Option<Arena>,
+    /// Whether an upload has already asked for the first arena made ahead.
+    started_uploads: bool,
 }
 // SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
 // only by the thread that cut the piece.
@@ -1209,7 +1215,7 @@ enum Want {
     Arena,
 }
 
-/// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
+/// Upload memory made for a [`Want`], outside the queue lock ([`make_upload`]).
 enum Made {
     Own(ID3D12Resource, *mut u8),
     Arena(Arena),
@@ -1219,9 +1225,9 @@ enum Made {
 /// writes the bytes.
 type Cut = (ID3D12Resource, u64, *mut u8);
 
-/// The upload memory `want` asks for. Called with no lock held: a creation
-/// is a driver call.
-fn make_upload(want: Want) -> Option<Made> {
+/// The upload memory `want` asks for. The queue lock is let go before
+/// calling the driver.
+fn make_upload(want: Want, claim: Option<&crate::heaps::UploadClaim>) -> Option<Made> {
     let host = crate::host::host()?;
     Some(match want {
         Want::Own(len) => {
@@ -1229,7 +1235,7 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
+            let (buffer, data) = host.upload_buffer_claimed(crate::hostmem::Pool::Upload, ARENA, claim)?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
             Made::Arena(Arena { buffer, data, used: 0 })
         }
@@ -1246,7 +1252,10 @@ impl Queue {
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
         if len > OWN_UPLOAD {
             return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
+                Some(Made::Own(buffer, data)) => {
+                    self.upload_used(0);
+                    Ok(((buffer, 0, data), None))
+                }
                 _ => Err(Want::Own(len)),
             };
         }
@@ -1254,7 +1263,14 @@ impl Queue {
         let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
             match made {
                 Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
-                _ => return Err(Want::Arena),
+                // `LARP_UPLOAD_AHEAD`: the one `crate::ahead`'s thread made meanwhile.
+                _ => match take_next() {
+                    Some(a) => {
+                        crate::ahead::count(crate::ahead::counter::ARENA_TAKEN);
+                        self.arena.replace(a).map(Made::Arena)
+                    }
+                    None => return Err(Want::Arena),
+                },
             }
         } else {
             made
@@ -1262,8 +1278,20 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
+        let used = a.used;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+        let cut = (a.buffer.clone(), at, unsafe { a.data.add(at as usize) });
+        self.upload_used(used);
+        Ok((cut, spare))
+    }
+
+    fn upload_used(&mut self, used: u64) {
+        // Only a real cut can rearm a spare discarded under pressure.
+        let resumed = ARENA_DEMAND.discarded() && ARENA_DEMAND.resume_at_cut(crate::ahead::ram_ok());
+        if resumed || !self.started_uploads || used * 4 > ARENA * 3 {
+            self.started_uploads = true;
+            make_next();
+        }
     }
 }
 
@@ -1280,25 +1308,84 @@ impl Queue {
 /// the lock).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let want = {
+        // The displaced arena also goes after the lock if `then` unwinds.
+        let spare;
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
+            // What the cut handed back (the arena `take_next` replaced) is let go after the lock: its
+            // last release may reach `crate::heaps` and the driver.
+            Ok((cut, unused)) => {
+                spare = unused;
+                let r = then(q, cut);
+                drop(g);
+                drop(spare);
+                return Some(r);
+            }
             Err(want) => want,
         }
     };
-    let made = make_upload(want)?;
+    // Wait outside the queue and pool locks. Both an inline maker and the
+    // worker publish before giving up the claim, so check the queue and
+    // `NEXT` again before making anything inline.
+    let mut want = want;
+    let made;
+    let spare;
+    let mut create = None;
+    if matches!(want, Want::Arena)
+        && (crate::perf_flags::upload_singleflight() || crate::heaps::upload_ahead())
+    {
+        let guard = crate::heaps::UPLOAD_CREATE.claim();
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            return None;
+        }
+        match q.cut(len, None) {
+            // As above: the spare goes after both locks.
+            Ok((cut, unused)) => {
+                spare = unused;
+                drop(guard);
+                let r = then(q, cut);
+                drop(g);
+                drop(spare);
+                return Some(r);
+            }
+            Err(w) => want = w,
+        }
+        drop(g);
+        create = Some(guard);
+    }
+    crate::ahead::count(match want {
+        Want::Arena => crate::ahead::counter::ARENA_INLINE,
+        Want::Own(_) => crate::ahead::counter::OWN_UPLOAD,
+    });
+    made = make_upload(want, create.as_ref())?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
+        // Not wanted any more, but made. With `LARP_UPLOAD_SINGLEFLIGHT` or `LARP_UPLOAD_AHEAD` it goes
+        // in as the arena if the current one has no room (the next cut finds it); otherwise it is let
+        // go, as before these switches.
+        let keep = crate::perf_flags::upload_singleflight() || crate::perf_flags::upload_ahead();
+        spare = match made {
+            Made::Arena(a) if keep && q.arena.as_ref().is_none_or(|c| c.used + PLACEMENT > ARENA) => q.arena.replace(a).map(Made::Arena),
+            other => Some(other),
+        };
         drop(g);
-        drop(made);
+        drop(create);
+        drop(spare);
         return None;
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    // (`cut` refuses only a `Made` of the other kind, and `want` came from this same `len`: the
+    // memory made is never dropped here under the lock.)
+    let (cut, unused) = q.cut(len, Some(made)).ok()?;
+    spare = unused;
+    // The arena is in the queue: those that waited for it may cut from it.
+    drop(create);
     let r = then(q, cut);
     drop(g);
     drop(spare);
@@ -1306,6 +1393,209 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+
+/// `LARP_UPLOAD_AHEAD`: the arena made ahead, for the cut that finds the current one full.
+static NEXT: Mutex<Option<Arena>> = Mutex::new(None);
+
+fn take_next() -> Option<Arena> {
+    NEXT.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// The first upload and each cut past three quarters of the arena ask the
+/// worker for the next one. Called under `QUEUE`, with `NEXT` a leaf lock.
+fn make_next() {
+    use crate::ahead::Job;
+    if !crate::heaps::upload_ahead() || ARENA_DEMAND.discarded() {
+        return;
+    }
+    if ARENA_DEMAND.waiting() {
+        if crate::ahead::ram_ok() {
+            crate::ahead::want(Job::UploadHeap);
+        }
+    } else if NEXT.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        crate::ahead::want(Job::Arena);
+    }
+}
+
+/// Deferred demand survives the heap cap. A spare discarded under RAM
+/// pressure needs a new cut above the RAM floor before a job can rebuild it.
+struct ArenaDemand(AtomicU8);
+
+impl ArenaDemand {
+    const IDLE: u8 = 0;
+    const WAITING: u8 = 1;
+    const DISCARDED: u8 = 2;
+
+    const fn new() -> Self {
+        Self(AtomicU8::new(Self::IDLE))
+    }
+
+    fn waiting(&self) -> bool {
+        self.0.load(Relaxed) == Self::WAITING
+    }
+
+    fn defer(&self) {
+        self.0.store(Self::WAITING, Relaxed);
+    }
+
+    fn filled(&self) {
+        self.0.store(Self::IDLE, Relaxed);
+    }
+
+    fn discard(&self) {
+        self.0.store(Self::DISCARDED, Relaxed);
+    }
+
+    fn discarded(&self) -> bool {
+        self.0.load(Relaxed) == Self::DISCARDED
+    }
+
+    fn resume_at_cut(&self, ram_ok: bool) -> bool {
+        ram_ok && self.0.compare_exchange(Self::DISCARDED, Self::IDLE, Relaxed, Relaxed).is_ok()
+    }
+
+    fn room_returned(&self, ram_ok: bool, ask: impl FnOnce()) {
+        if ram_ok && self.waiting() {
+            ask();
+        }
+    }
+}
+
+static ARENA_DEMAND: ArenaDemand = ArenaDemand::new();
+
+pub(crate) fn arena_discarded() -> bool {
+    ARENA_DEMAND.discarded()
+}
+
+/// An upload range is free or a caller installed a heap. Wake the arena
+/// job where demand was deferred, including at the heap cap.
+pub(crate) fn upload_room() {
+    ARENA_DEMAND.room_returned(crate::ahead::ram_ok(), || {
+        crate::ahead::want(crate::ahead::Job::Arena);
+    });
+}
+
+pub(crate) fn arena_waiting() -> bool {
+    ARENA_DEMAND.waiting()
+}
+
+/// The worker gives up its unused arena before trimming empty heaps.
+/// Dropping the mapping can give its range back to `POOLS`.
+pub(crate) fn trim_next() {
+    let discarded = {
+        let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+        let arena = next.take();
+        if arena.is_some() {
+            ARENA_DEMAND.discard();
+        }
+        arena
+    };
+    if let Some(arena) = discarded {
+        drop(arena);
+        crate::ahead::count(crate::ahead::counter::ARENA_SURPLUS);
+    }
+}
+
+#[cfg(test)]
+mod arena_tests {
+    use super::*;
+
+    #[test]
+    fn a_waiting_arena_survives_the_cap_until_published() {
+        let demand = ArenaDemand::new();
+        demand.room_returned(true, || unreachable!());
+        demand.defer();
+        // No heap is made at the cap. The earlier demand stays pending, even
+        // when a returned range arrives under the host's RAM floor.
+        demand.room_returned(false, || unreachable!());
+        assert!(demand.waiting());
+        let mut wakes = 0;
+        demand.room_returned(true, || wakes += 1);
+        assert_eq!(wakes, 1);
+        assert!(demand.waiting());
+        demand.filled();
+        demand.room_returned(true, || unreachable!());
+        assert!(!demand.waiting());
+    }
+
+    #[test]
+    fn ram_recovery_wakes_a_waiting_arena_with_a_free_range() {
+        use crate::ahead::{Job, ram_recovery_job, upload_ram_room};
+
+        let demand = ArenaDemand::new();
+        demand.defer();
+        let below = upload_ram_room(Some(767 << 20), 768);
+        // A range big enough for an arena returns below the RAM floor.
+        demand.room_returned(below.0, || unreachable!());
+        let reuse = upload_ram_room(Some(800 << 20), 768);
+        assert_eq!(reuse, (true, false));
+        // The arena job takes the range from the existing heap. The
+        // heap-creation job still has insufficient RAM to make a heap.
+        assert_eq!(ram_recovery_job(below, reuse, demand.waiting()), Some(Job::Arena));
+        let grow = upload_ram_room(Some(896 << 20), 768);
+        assert_eq!(ram_recovery_job(reuse, grow, demand.waiting()), Some(Job::UploadHeap));
+    }
+
+    #[test]
+    fn a_discarded_spare_waits_for_a_cut_at_the_ram_floor() {
+        let demand = ArenaDemand::new();
+        demand.defer();
+        demand.discard();
+        assert!(!demand.waiting());
+        demand.room_returned(true, || unreachable!());
+        assert!(!demand.resume_at_cut(false));
+        assert!(demand.discarded());
+        assert!(demand.resume_at_cut(true));
+        assert!(!demand.discarded());
+        assert!(!demand.resume_at_cut(true));
+    }
+}
+
+pub(crate) fn make_ahead() -> crate::ahead::Step {
+    let Some(claim) = crate::heaps::UPLOAD_CREATE.try_claim() else { return crate::ahead::Step::Later };
+    make_ahead_claimed(&claim)
+}
+
+/// Called by the heap job before it gives up the claim. A caller waiting
+/// for that heap can then find the mapped arena in `NEXT`.
+pub(crate) fn fill_waiting_arena(claim: &crate::heaps::UploadClaim) -> crate::ahead::Step {
+    if ARENA_DEMAND.waiting() { make_ahead_claimed(claim) } else { crate::ahead::Step::Done }
+}
+
+/// The next arena is placed in an existing heap. If it has no room, the
+/// heap job can make one. Placement and mapping failures back off.
+fn make_ahead_claimed(_claim: &crate::heaps::UploadClaim) -> crate::ahead::Step {
+    use crate::ahead::Step;
+    use crate::heaps::Existing;
+    if arena_discarded() || NEXT.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return Step::Done;
+    }
+    if !crate::ahead::ram_ok() {
+        ARENA_DEMAND.defer();
+        return Step::Done;
+    }
+    let Some(host) = crate::host::host_if_initialized() else { return Step::Failed };
+    match host.upload_buffer_existing(crate::hostmem::Pool::Upload, ARENA) {
+        Existing::Placed((buffer, data)) => {
+            crate::host::name(&buffer, || "texture events' upload memory".into());
+            // Clear demand before a cut can take the arena and ask again.
+            {
+                let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+                ARENA_DEMAND.filled();
+                *next = Some(Arena { buffer, data, used: 0 });
+            }
+            crate::ahead::count(crate::ahead::counter::ARENA_AHEAD);
+            Step::Done
+        }
+        Existing::NoRoom => {
+            ARENA_DEMAND.defer();
+            crate::ahead::count(crate::ahead::counter::ARENA_WAITED);
+            crate::ahead::want(crate::ahead::Job::UploadHeap);
+            Step::Done
+        }
+        Existing::Failed => Step::Failed,
+    }
+}
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
