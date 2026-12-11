@@ -439,6 +439,24 @@ impl OwnedIndex {
             .collect()
     }
 
+    fn taken_ranges_in(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        if from >= to {
+            return Vec::new();
+        }
+        if let Some(snap) = self.fast.snapshot() {
+            if snap.taken_count == 0 || !(snap.taken_min < to && from < snap.taken_max) {
+                return Vec::new();
+            }
+            if snap.taken_count == 1 {
+                return vec![(snap.taken_min.max(from), snap.taken_max.min(to))];
+            }
+        }
+        meeting(&self.read().map, from, to)
+            .filter(|r| r.2 == Owner::Taken)
+            .map(|r| (r.0.max(from), r.1.min(to)))
+            .collect()
+    }
+
     fn pool_ranges(&self) -> Vec<(usize, usize)> {
         if let Some(snap) = self.fast.snapshot() {
             if snap.pool_count == 0 {
@@ -871,6 +889,59 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
 pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     OWNED.taken_meeting(at, len)
+}
+
+/// Taken buffer intervals overlapping `[from, to)`, clamped to `[from, to)`,
+/// in ascending order. Lock-free when no taken buffer touches `[from, to)`.
+pub(crate) fn taken_ranges_in(from: usize, to: usize) -> Vec<(usize, usize)> {
+    OWNED.taken_ranges_in(from, to)
+}
+
+/// Shrinks `[win_start, win_end)` around `[req_start, req_end)` so it does
+/// not overlap any taken buffer, preferring 64 KiB then 4 KiB page alignment.
+/// Returns `None` if `[req_start, req_end)` itself overlaps a taken buffer.
+pub(crate) fn clamp_outside_taken(
+    req_start: usize,
+    req_end: usize,
+    win_start: usize,
+    win_end: usize,
+) -> Option<(usize, usize)> {
+    let taken = taken_ranges_in(win_start, win_end);
+    clamp_window_outside(req_start, req_end, win_start, win_end, &taken)
+}
+
+fn clamp_window_outside(
+    req_start: usize,
+    req_end: usize,
+    win_start: usize,
+    win_end: usize,
+    taken: &[(usize, usize)],
+) -> Option<(usize, usize)> {
+    if req_start >= req_end || req_start < win_start || req_end > win_end {
+        return None;
+    }
+    let mut lo = win_start;
+    let mut hi = win_end;
+    for &(ts, te) in taken {
+        if ts < req_end && te > req_start {
+            return None;
+        }
+        if te <= req_start {
+            lo = lo.max(te);
+        }
+        if ts >= req_end {
+            hi = hi.min(ts);
+        }
+    }
+    for align in [0x1_0000usize, 0x1000usize] {
+        if let Some(lo_a) = lo.checked_next_multiple_of(align) {
+            let hi_a = hi & !(align - 1);
+            if lo_a <= req_start && req_end <= hi_a {
+                return Some((lo_a, hi_a));
+            }
+        }
+    }
+    Some((lo, hi))
 }
 
 /// The buffer at `[start, start + len)` of the write-combined heap is the
@@ -2305,5 +2376,46 @@ mod tests {
                 old_dt.as_secs_f64() / new_dt.as_secs_f64(),
             );
         }
+    }
+
+    #[test]
+    fn clamp_window_outside_avoids_taken_buffers() {
+        // Exact addresses from issue #266: 2048-byte request inside a 4 MiB window
+        // with nearby taken buffers that do not overlap the request itself.
+        let req_start = 0x1949e_34f0usize;
+        let req_end = req_start + 2048;
+        let win_start = 0x19480_0000usize;
+        let win_end = 0x194c0_0000usize;
+        let taken = [
+            (0x1949d_e120usize, 0x1949d_e33c),
+            (0x1949e_0820usize, 0x1949e_0934),
+            (0x194a0_0000usize, 0x194a1_0000),
+        ];
+
+        let (lo, hi) = clamp_window_outside(req_start, req_end, win_start, win_end, &taken)
+            .expect("clean request should clamp around taken buffers");
+        assert!(lo <= req_start && req_end <= hi);
+        assert_eq!(lo % 0x1000, 0);
+        for &(ts, te) in &taken {
+            assert!(hi <= ts || lo >= te, "clamped [{lo:#x}, {hi:#x}) overlaps taken [{ts:#x}, {te:#x})");
+        }
+
+        // Prefers 64 KiB alignment when taken buffers are outside the 64 KiB block.
+        let (lo64, hi64) = clamp_window_outside(
+            0x1949e_34f0,
+            0x1949e_3cf0,
+            win_start,
+            win_end,
+            &[(0x19490_0000, 0x19491_0000), (0x194b0_0000, 0x194b1_0000)],
+        )
+        .unwrap();
+        assert_eq!(lo64, 0x19491_0000);
+        assert_eq!(hi64, 0x194b0_0000);
+
+        // Request that genuinely overlaps a taken buffer returns None.
+        assert_eq!(
+            clamp_window_outside(0x1949e_0800, 0x1949e_0900, win_start, win_end, &taken),
+            None
+        );
     }
 }
