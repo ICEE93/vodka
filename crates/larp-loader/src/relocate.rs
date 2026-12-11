@@ -83,6 +83,15 @@ struct Layout {
     functions: Vec<(u32, u32)>,
     /// Offsets in the image of its absolute 64-bit pointers.
     pointers: Vec<u32>,
+    /// The size the headers give the image, which no derived range may leave.
+    size_of_image: u32,
+}
+
+/// `start..start + len` where the headers' arithmetic puts it and the image
+/// holds it, `None` where the sum overflows or ends past `size_of_image`.
+fn extent(start: u32, len: u32, size_of_image: u32) -> Option<Range<u32>> {
+    let end = start.checked_add(len)?;
+    (end <= size_of_image).then_some(start..end)
 }
 
 /// # Safety
@@ -102,40 +111,67 @@ unsafe fn layout(base: usize) -> Option<Layout> {
         }
         let sections = u16_at(pe + 6) as usize;
         let optional = pe + 24;
+        let size_of_image = u32_at(optional + 56);
         let first = optional + u16_at(pe + 20) as usize;
         let directory = |i: usize| (u32_at(optional + 112 + 8 * i), u32_at(optional + 112 + 8 * i + 4));
         let mut code = Vec::new();
         for s in 0..sections {
             let at = first + 40 * s;
+            // A section header that does not fit in the image leaves none
+            // behind it to read, and a section that does not is no code.
+            if at.checked_add(40).is_none_or(|end| end > size_of_image as usize) {
+                break;
+            }
             if u32_at(at + 36) & 0x2000_0000 != 0 {
-                code.push(u32_at(at + 12)..u32_at(at + 12) + u32_at(at + 8));
+                if let Some(range) = extent(u32_at(at + 12), u32_at(at + 8), size_of_image) {
+                    code.push(range);
+                }
             }
         }
         let (table, size) = directory(3);
-        let mut functions: Vec<(u32, u32)> = (0..size as usize / 12)
-            .map(|i| (u32_at(table as usize + 12 * i), u32_at(table as usize + 12 * i + 4)))
-            .filter(|&(b, e)| b < e)
-            .collect();
+        // A function table that leaves the image is not read at all.
+        let mut functions: Vec<(u32, u32)> = extent(table, size, size_of_image)
+            .map_or_else(Vec::new, |table| {
+                (0..table.len() as usize / 12)
+                    .map(|i| {
+                        let at = table.start as usize + 12 * i;
+                        (u32_at(at), u32_at(at + 4))
+                    })
+                    .filter(|&(b, e)| b < e && e <= size_of_image)
+                    .collect()
+            });
         functions.sort_unstable();
         let (relocations, size) = directory(5);
         let mut pointers = Vec::new();
-        let mut at = relocations as usize;
-        let end = at + size as usize;
-        while at + 8 <= end {
-            let (page, block) = (u32_at(at), u32_at(at + 4) as usize);
-            if block < 8 {
-                break;
-            }
-            for e in (at + 8..at + block).step_by(2) {
-                let entry = u16_at(e);
-                // IMAGE_REL_BASED_DIR64
-                if entry >> 12 == 10 {
-                    pointers.push(page + (entry & 0xFFF) as u32);
+        // Blocks are read only inside the directory, and a pointer only
+        // where eight bytes of it fit in the image.
+        if let Some(dir) = extent(relocations, size, size_of_image) {
+            let mut at = dir.start;
+            while at.checked_add(8).is_some_and(|end| end <= dir.end) {
+                let (page, block) = (u32_at(at as usize), u32_at(at as usize + 4));
+                if block < 8 {
+                    break;
                 }
+                let Some(block_end) = at.checked_add(block) else { break };
+                if block_end > dir.end {
+                    break;
+                }
+                let mut e = at + 8;
+                while e.checked_add(2).is_some_and(|end| end <= block_end) {
+                    let entry = u16_at(e as usize);
+                    // IMAGE_REL_BASED_DIR64
+                    if entry >> 12 == 10 {
+                        let pointer = page.wrapping_add((entry & 0xFFF) as u32);
+                        if pointer.checked_add(8).is_some_and(|end| end <= size_of_image) {
+                            pointers.push(pointer);
+                        }
+                    }
+                    e += 2;
+                }
+                at = block_end;
             }
-            at += block;
         }
-        Some(Layout { code, functions, pointers })
+        Some(Layout { code, functions, pointers, size_of_image })
     }
 }
 
@@ -255,6 +291,12 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
                 layout.functions.get(i).map_or(section.end, |&(begin, _)| begin.min(section.end)),
             ),
         };
+        // A table that puts a function's end at or before its start names
+        // no code to read: it is left out, as a function the table lacks.
+        if begin >= end {
+            c += 1;
+            continue;
+        }
         let mut image_relative = None;
         // SAFETY: code of the mapped image.
         unsafe {
@@ -398,14 +440,23 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
 pub unsafe fn function_ends(base: usize, starts: &[u32]) -> Vec<Option<u32>> {
     // SAFETY: by contract.
     let Some(layout) = (unsafe { layout(base) }) else { return vec![None; starts.len()] };
+    let size_of_image = layout.size_of_image;
     starts
         .iter()
         .map(|&start| {
+            if start >= size_of_image {
+                return None;
+            }
             let i = layout.functions.partition_point(|&(begin, _)| begin < start);
             layout.functions.get(i).filter(|&&(begin, _)| begin == start).map(|&(_, end)| end).or_else(|| {
                 // A leaf function has no entry: it ends with its first
                 // `ret`, if no function of the table lies in between.
-                let limit = layout.functions.get(i).map_or(u32::MAX, |&(begin, _)| begin).min(start.saturating_add(256));
+                let limit = layout
+                    .functions
+                    .get(i)
+                    .map_or(u32::MAX, |&(begin, _)| begin)
+                    .min(start.saturating_add(256))
+                    .min(size_of_image);
                 layout.functions.get(i.wrapping_sub(1)).is_none_or(|&(_, end)| end <= start).then_some(())?;
                 // SAFETY: mapped code of the image, by the caller's word
                 // that a function starts here.
@@ -424,4 +475,22 @@ pub unsafe fn function_ends(base: usize, starts: &[u32]) -> Vec<Option<u32>> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extent;
+
+    #[test]
+    fn extent_stays_inside_the_image() {
+        // Inside, up to the last byte, and empty at the very end are kept.
+        assert_eq!(extent(0x1000, 0x200, 0x2000), Some(0x1000..0x1200));
+        assert_eq!(extent(0x1000, 0x1000, 0x2000), Some(0x1000..0x2000));
+        assert_eq!(extent(0x2000, 0, 0x2000), Some(0x2000..0x2000));
+        // Past the image, or an addition that wraps, is no range at all.
+        assert_eq!(extent(0x1F00, 0x200, 0x2000), None);
+        assert_eq!(extent(0x2001, 0, 0x2000), None);
+        assert_eq!(extent(0xFFFF_FFF0, 0x20, u32::MAX), None);
+        assert_eq!(extent(1, u32::MAX, u32::MAX), None);
+    }
 }
