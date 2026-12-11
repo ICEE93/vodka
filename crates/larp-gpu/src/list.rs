@@ -1918,7 +1918,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && !copy_owned(list, dst, src, len)
     {
         let len = len as usize;
-        list.defer(move || {
+        list.defer_ranged(dst as *mut u8, src as *const u8, len, move || {
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)
             {

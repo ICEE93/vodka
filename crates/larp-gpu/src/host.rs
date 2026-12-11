@@ -3644,6 +3644,47 @@ impl StepFrom {
     }
 }
 
+/// The work of a [`Step::Run`], with the title-memory ranges it reads and
+/// writes when it is a copy. A step with no ranges may write title memory
+/// anywhere, so it takes the full settle ([`late_blocked`]).
+trait RunStep: Send {
+    fn run(&self);
+    /// `(source, destination)` title-memory ranges, if the work is a copy
+    /// over exactly those and no more.
+    fn ranges(&self) -> Option<((usize, usize), (usize, usize))> {
+        None
+    }
+}
+
+/// A [`Step::Run`] that names no ranges: work that may write title memory
+/// anywhere. Kept for callers that cannot name their ranges ([`defer`]).
+#[allow(dead_code)]
+struct PlainRun<F>(F);
+
+impl<F: Fn() + Send> RunStep for PlainRun<F> {
+    fn run(&self) {
+        (self.0)()
+    }
+}
+
+/// A [`Step::Run`] that copies `src` to `dst`: only flights whose writes
+/// overlap those two ranges must land before it.
+struct RangedRun<F> {
+    src: (usize, usize),
+    dst: (usize, usize),
+    work: F,
+}
+
+impl<F: Fn() + Send> RunStep for RangedRun<F> {
+    fn run(&self) {
+        (self.work)()
+    }
+
+    fn ranges(&self) -> Option<((usize, usize), (usize, usize))> {
+        Some((self.src, self.dst))
+    }
+}
+
 /// One piece of submission-time work, in recorded order.
 enum Step {
     /// A copy into title memory (destination, source, bytes, what made
@@ -3656,8 +3697,10 @@ enum Step {
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes. With who asked (diagnostics, `crate::askwhy`).
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
-    /// Work that may write title memory.
-    Run(Box<dyn Fn() + Send>),
+    /// Work that may write title memory. [`RunStep::ranges`] names the
+    /// title-memory ranges it reads and writes when the work is a copy:
+    /// the flights writing only those need land before it ([`late_blocked`]).
+    Run(Box<dyn RunStep>),
     /// Work that writes host memory only.
     Host(Box<dyn Fn() + Send>),
     /// Work that writes host memory only, reading title memory `(address, bytes)`.
@@ -4756,6 +4799,12 @@ static LATE_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atom
 /// card, by why they settled (the `WHY_` places).
 static LATE_WAITED: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
+/// Since the last frame-rate line: ranged [`Step::Run`]s (copies that name
+/// their source and destination) met when a submission was checked against
+/// the flights: all of them, those that waited for a flight writing a
+/// range, and those that did not.
+static RUN_RANGED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Diagnostics, since the last frame-rate line: the settles for title
 /// memory read with the relay: settles, flights in the air
 /// when each began, flights still in the air when each ended, microseconds
@@ -4826,7 +4875,7 @@ impl ReadSettle {
         let (mut before, mut total) = (None, 0u64);
         for list in runs {
             for step in &list.deferred().copies {
-                if before.is_none() && blocked_by_steps(&written, &by_copy, std::iter::once(step)).is_some() {
+                if before.is_none() && blocked_by_steps(&written, &by_copy, std::iter::once(step), false).is_some() {
                     before = Some(total);
                     read_first(step, &written, &by_copy);
                 }
@@ -5809,6 +5858,7 @@ fn blocked_by_steps<'a>(
     written: &[(usize, usize)],
     by_copy: &[(usize, usize, usize)],
     steps: impl IntoIterator<Item = &'a Step>,
+    count: bool,
 ) -> Option<(usize, Option<usize>)> {
     if written.is_empty() {
         return None;
@@ -5856,7 +5906,23 @@ fn blocked_by_steps<'a>(
                     }
                 }
             }
-            Step::Run(_) => return Some((WHY_RUN, None)),
+            // A run over named ranges is a copy: only flights writing its
+            // source or destination must land first. One without ranges may
+            // write title memory anywhere, so it takes the full settle.
+            Step::Run(work) => {
+                if let Some(((src, src_end), (dst, dst_end))) = work.ranges() {
+                    let hit = any_written(src, src_end) || any_written(dst, dst_end);
+                    if count {
+                        RUN_RANGED[0].fetch_add(1, Ordering::Relaxed);
+                        RUN_RANGED[if hit { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if hit && read_stat.is_none() {
+                        read_stat = Some(Some(15));
+                    }
+                } else {
+                    return Some((WHY_RUN, None));
+                }
+            }
             Step::GpuWrite(..) | Step::Host(_) => {}
         }
     }
@@ -5878,7 +5944,7 @@ fn blocked_by(
     let mut read_stat: Option<Option<usize>> = None;
     for list in runs {
         let deferred = list.deferred();
-        if let Some((why, stat)) = blocked_by_steps(written, by_copy, &deferred.copies) {
+        if let Some((why, stat)) = blocked_by_steps(written, by_copy, &deferred.copies, count) {
             if why == WHY_RUN {
                 return Some(WHY_RUN);
             }
@@ -5896,6 +5962,47 @@ fn blocked_by(
         return Some(WHY_READ);
     }
     None
+}
+
+#[cfg(test)]
+mod run_range_tests {
+    use super::*;
+
+    fn ranged(src: usize, dst: usize, len: usize) -> Step {
+        Step::Run(Box::new(RangedRun {
+            src: (src, src + len),
+            dst: (dst, dst + len),
+            work: || {},
+        }))
+    }
+
+    #[test]
+    fn a_ranged_run_clear_of_every_flight_write_does_not_settle() {
+        let written = [(0x1000, 0x2000)];
+        let steps = [ranged(0x8000, 0x9000, 0x100)];
+        assert!(blocked_by_steps(&written, &[], &steps, false).is_none());
+    }
+
+    #[test]
+    fn a_ranged_run_whose_destination_a_flight_writes_waits() {
+        let written = [(0x9000, 0x9100)];
+        let steps = [ranged(0x8000, 0x9000, 0x100)];
+        assert_eq!(blocked_by_steps(&written, &[], &steps, false).map(|(why, _)| why), Some(WHY_READ));
+    }
+
+    #[test]
+    fn a_ranged_run_whose_source_a_flight_writes_waits() {
+        let written = [(0x8080, 0x80a0)];
+        let steps = [ranged(0x8000, 0x9000, 0x100)];
+        assert_eq!(blocked_by_steps(&written, &[], &steps, false).map(|(why, _)| why), Some(WHY_READ));
+    }
+
+    #[test]
+    fn a_rangeless_run_still_takes_the_full_settle() {
+        let written = [(0x1000, 0x2000)];
+        let steps = [Step::Run(Box::new(PlainRun(|| {})))];
+        assert_eq!(blocked_by_steps(&written, &[], &steps, false).map(|(why, _)| why), Some(WHY_RUN));
+    }
 }
 
 /// With flights in the air, after the submission's write-watch asking:
@@ -6422,6 +6529,16 @@ fn late_line(frames: f64) {
             w[WHY_RUN],
             w[WHY_MOST],
             w[WHY_FENCE],
+        );
+    }
+    {
+        let r: Vec<u64> = RUN_RANGED.iter().map(|r| r.swap(0, Ordering::Relaxed)).collect();
+        tracing::debug!(
+            "ranged steps of ours (copies that name their ranges), per frame: {:.1} met the flights in the air, \
+             {:.1} waited for a flight writing their source or destination, {:.1} did not",
+            r[0] as f64 / frames,
+            r[1] as f64 / frames,
+            r[2] as f64 / frames,
         );
     }
     #[cfg(feature = "diagnostics")]
@@ -12966,9 +13083,27 @@ impl HostList {
 
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
+    // The rangeless fallback: callers that can name what they copy use
+    // [`HostList::defer_ranged`], which waits only for overlapping flights.
+    #[allow(dead_code)]
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
-        deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.copies.push(Step::Run(Box::new(PlainRun(work))));
+        deferred.refreshed.clear();
+        self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// As [`HostList::defer`], for `work` that copies `len` bytes from
+    /// `src` to `dst` and writes nothing else: with flights in the air,
+    /// only those writing either range must land before it runs, not the
+    /// whole line ([`late_blocked`]).
+    pub(crate) fn defer_ranged(&self, dst: *mut u8, src: *const u8, len: usize, work: impl Fn() + Send + 'static) {
+        let mut deferred = self.deferred();
+        deferred.copies.push(Step::Run(Box::new(RangedRun {
+            src: (src as usize, src as usize + len),
+            dst: (dst as usize, dst as usize + len),
+            work,
+        })));
         deferred.refreshed.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
@@ -13175,18 +13310,25 @@ impl HostList {
                     batch.add_exact(shadow, *address, *len, *ask);
                     continue;
                 }
-                Step::Run(work) | Step::Host(work) | Step::HostRead(_, _, work) => {
-                    if matches!(step, Step::Run(_)) {
-                        batch.title_written();
-                    }
+                Step::Run(work) => {
+                    batch.title_written();
                     let phase = crate::vmcalls::enter(crate::vmcalls::Phase::Steps);
-                    work();
+                    work.run();
                     drop(phase);
                     // It wrote title memory, where is not known here: the
                     // submission's one asking ends, later refreshes ask anew.
-                    if matches!(step, Step::Run(_)) {
-                        crate::watch::ask_once_end();
+                    crate::watch::ask_once_end();
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        add(C::Runs, 1);
+                        add(C::RunUs, since());
                     }
+                    continue;
+                }
+                Step::Host(work) | Step::HostRead(_, _, work) => {
+                    let phase = crate::vmcalls::enter(crate::vmcalls::Phase::Steps);
+                    work();
+                    drop(phase);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
