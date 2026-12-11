@@ -3301,6 +3301,8 @@ mod watch_tests {
 
     #[test]
     fn journal_striping_records_and_reads_across_64mib_boundary() {
+        // Shares the global journal with the guard tests: serialise.
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base_page = 0x20_0000usize;
         let boundary = ((base_page >> JOURNAL_PAGE_STRIPE_SHIFT) + 1) << JOURNAL_PAGE_STRIPE_SHIFT;
         let first = boundary - 2;
@@ -3319,6 +3321,8 @@ mod watch_tests {
 
     #[test]
     fn subpages_accumulate_and_conservatively_promote_on_whole_page_write() {
+        // Shares the global journal with the guard tests: serialise.
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let first = 0x30_0000usize;
         let last = first + 2;
         journal_clear_range(first, last);
