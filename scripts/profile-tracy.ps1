@@ -50,6 +50,10 @@ Set `LARP_FRAME_GENERATION`: `off`, `2x`, `3x` or `4x`.
 .PARAMETER SubrenderWorkers
 Set `LARP_SUBRENDER_WORKERS` (5 to 8).
 
+.PARAMETER MakeHere
+Set `LARP_MAKE_HERE`: `0` stops recording threads from creating pipelines
+themselves; they wait their budget and the draw falls back or is dropped.
+
 .PARAMETER DryRun
 Print the environment and command line without starting anything.
 
@@ -69,6 +73,7 @@ param(
     [string]$Reflex = '',
     [string]$FrameGeneration = '',
     [int]$SubrenderWorkers = 0,
+    [int]$MakeHere = -1,
     [switch]$Fine,
     [int]$PipelineWaitMs = -1,
     [int]$FrameSpinUs = -1,
@@ -200,6 +205,7 @@ $envs['LARP_TRACY_WAIT'] = if ($StartDelay -gt 0) { '0' } else { [string]$WaitSe
 if ($Reflex) { $envs['LARP_REFLEX'] = $Reflex }
 if ($FrameGeneration) { $envs['LARP_FRAME_GENERATION'] = $FrameGeneration }
 if ($SubrenderWorkers -gt 0) { $envs['LARP_SUBRENDER_WORKERS'] = [string]$SubrenderWorkers }
+if ($MakeHere -ge 0) { $envs['LARP_MAKE_HERE'] = [string]$MakeHere }
 if ($Fine) { $envs['LARP_TRACY_FINE'] = '1' }
 if ($PipelineWaitMs -ge 0) { $envs['LARP_PIPELINE_WAIT_MS'] = [string]$PipelineWaitMs }
 if ($FrameSpinUs -ge 0) { $envs['LARP_FRAME_SPIN_US'] = [string]$FrameSpinUs }

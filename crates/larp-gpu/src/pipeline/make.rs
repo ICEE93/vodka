@@ -1371,6 +1371,19 @@ fn run_with_frame_budget(
 /// with nothing counted yet and waited the whole half second, 2.5 s of
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
+/// Whether a recording thread may make a pipeline itself (`LARP_MAKE_HERE`,
+/// default on). Off: the thread only waits its budget, then the draw falls
+/// back or is dropped, so a multi-second driver PSO creation cannot stall
+/// the frame.
+fn make_here_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        !std::env::var("LARP_MAKE_HERE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 fn wait(p: &Pending, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
@@ -1381,7 +1394,7 @@ fn wait(p: &Pending, frame: u64) {
         let started = Instant::now();
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
-        if !p.computes() && claim(p) {
+        if !p.computes() && make_here_allowed() && claim(p) {
             make_here(p);
         } else {
             until_made(p, left);
