@@ -12,6 +12,7 @@
 //! title pipeline's key only for one build of everything between them: the
 //! executable (translator, root signatures, the host's description of the
 //! state), the translation's settings ([`translation_settings`]), the
+//! screen effects left out (`crate::shader_cache::postfx_asked`), the
 //! shader replacements, the static samplers' places (`super::samplers`), the
 //! host's D3D12 runtime and the environment's switches. The file holds a hash
 //! of all of them ([`Parts`]); a file of another identity is not read, and the
@@ -39,6 +40,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+use larp_shader::emit::Strips;
 
 const FILE: &str = "warm-manifest-v1.bin";
 const MAGIC: &[u8; 8] = b"VICMAN01";
@@ -465,6 +468,10 @@ struct Parts {
     /// The translation's settings ([`translation_settings`]); its sources
     /// are in [`Parts::exe`].
     translation: [u8; 32],
+    /// The screen effects left out (`crate::shader_cache::postfx_asked`):
+    /// given by the settings file, not the environment, they change the
+    /// translation of the programs they strip and drop their replacements.
+    postfx: Strips,
     diagnostics: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
     replacements: [u8; 32],
@@ -488,6 +495,8 @@ impl Parts {
         part(&self.dir);
         part(&self.exe);
         part(&self.translation);
+        let postfx = self.postfx;
+        part(&[postfx.vignette, postfx.gradient, postfx.dof, postfx.heat_haze].map(u8::from));
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
         part(self.samplers);
@@ -517,6 +526,9 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe,
         translation: translation_settings(),
+        // The settings file is read before the title runs (`larp_hle::settings::load`),
+        // so before its first pipeline loads the manifest (`make::listed`).
+        postfx: crate::shader_cache::postfx_asked(),
         diagnostics: cfg!(feature = "diagnostics"),
         replacements: crate::shader_replace::identity(),
         // After the host is made: its device primes the samplers.
@@ -643,6 +655,7 @@ mod tests {
             dir: b"F:/cache/pipelines/blobs".to_vec(),
             exe: [1; 32],
             translation: [2; 32],
+            postfx: Strips::default(),
             diagnostics: false,
             replacements: [3; 32],
             samplers: b"title places",
@@ -661,10 +674,14 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 12] = [
+        let flips: [(&str, Flip); 16] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
+            ("depth of field left out", |p| p.postfx.dof = true),
+            ("vignette left out", |p| p.postfx.vignette = true),
+            ("dark edges left out", |p| p.postfx.gradient = true),
+            ("heat haze left out", |p| p.postfx.heat_haze = true),
             ("diagnostics", |p| p.diagnostics = true),
             ("replacements", |p| p.replacements[5] ^= 1),
             ("samplers refused", |p| p.samplers = b"this run's places"),
