@@ -1,6 +1,6 @@
-//! The decoded-result store: the bytes a BCPack request with a file source
-//! decoded to, kept across runs so that the same request again is a read
-//! of the store and a copy, with no inflate and no BCPack decode.
+//! The decoded-result store: the bytes a BCPack or zlib request with a file
+//! source decoded to, kept across runs so that the same request again is a
+//! read of the store and a copy, with no inflate and no BCPack decode.
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
 //! opened it (its path, size and modification time), the source offset and
@@ -25,7 +25,8 @@
 //! Entries are written by one thread from a queue of at most 256 MiB of
 //! decoded bytes; a result that does not fit is not stored (counted). The
 //! store stops taking entries at `LARP_DSTORAGE_CACHE_GB` of data
-//! (256 by default).
+//! (256 by default), or sooner when storing more would leave its drive
+//! with less than [`KEEP_FREE`] free ([`Room`]).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -60,6 +61,18 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
+/// What the store leaves free on its drive: the rest of the cache, the
+/// logs and a page file on the same drive need room too, and a full drive
+/// fails far from the store (#5223).
+const KEEP_FREE: u64 = 10 << 30;
+/// Bytes stored between two looks at the drive's free space.
+const LOOK_EVERY: u64 = 256 << 20;
+/// Most entries the index holds in memory, whatever the data cap: an
+/// entry is a 48-byte key and a 24-byte place, plus the map's control
+/// byte, and this many fill 2^20 buckets at the map's 7/8 load, so the
+/// index stays under ~73 MiB however small the stored results are. (At
+/// the measured ~72 KiB average a result, that is ~63 GiB of data.)
+const MAX_ENTRIES: usize = (1 << 20) / 8 * 7;
 /// Largest thread-local read/write scratch buffer retained between requests.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
 /// Payloads up to this size are merged with their record header into one write.
@@ -130,6 +143,8 @@ type IndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
 struct Store {
     data: PathBuf,
     cap: u64,
+    /// [`MAX_ENTRIES`], smaller in tests.
+    max_entries: usize,
     /// By the exact 48-byte request key: where the entry's data record is.
     index: RwLock<IndexMap>,
     queue: Mutex<VecDeque<Entry>>,
@@ -141,6 +156,7 @@ impl Store {
         Self {
             data: dir.join("data.bin"),
             cap,
+            max_entries: MAX_ENTRIES,
             index: RwLock::new(IndexMap::default()),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
@@ -176,6 +192,36 @@ fn parse_cap_bytes(raw: Option<&str>) -> u64 {
         .saturating_mul(1 << 30)
 }
 
+/// Disables further writes and drops any queued entries under `store.queue`'s
+/// lock so no racing producer can push an entry after the queue is cleared.
+fn stop_writing_with(store: &Store, writing: &AtomicBool) {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    writing.store(false, Release);
+    queue.clear();
+}
+
+/// Marks store startup as failed, disables writes, and drains any entries
+/// queued while `STATE == LOADING` so their decoded buffers are not leaked
+/// for the rest of the process lifetime.
+fn fail_open_with(store: &Store, state: &AtomicU8, writing: &AtomicBool) {
+    state.store(FAILED, Release);
+    stop_writing_with(store, writing);
+}
+
+/// Enqueues `entry` if writing is still enabled under `store.queue`'s lock.
+/// Returns `false` (dropping `entry` immediately) once `stop_writing_with`
+/// has disabled writes.
+fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    if !writing.load(Acquire) {
+        return false;
+    }
+    queue.push_back(entry);
+    drop(queue);
+    store.wake.notify_one();
+    true
+}
+
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
@@ -195,13 +241,18 @@ pub(crate) fn open(dir: PathBuf) {
                     write(store, files);
                 }
                 Err(error) => {
-                    STATE.store(FAILED, Release);
+                    fail_open_with(store, &STATE, &WRITING);
                     tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
                 }
             }
         });
     if started.is_err() {
-        STATE.store(FAILED, Release);
+        if let Some(store) = STORE.get() {
+            fail_open_with(store, &STATE, &WRITING);
+        } else {
+            STATE.store(FAILED, Release);
+            WRITING.store(false, Release);
+        }
     }
 }
 
@@ -227,6 +278,35 @@ struct Files {
     index: std::fs::File,
     data_end: u64,
     index_end: u64,
+}
+
+/// How far the data may grow and still leave [`KEEP_FREE`] on the drive,
+/// as of the last look at its free space; looked at again once
+/// [`LOOK_EVERY`] more is stored. A drive whose free space cannot be
+/// asked takes nothing more.
+struct Room {
+    /// Where the data may end.
+    limit: u64,
+    /// Where the data ends when the free space is looked at again.
+    look_at: u64,
+}
+
+impl Room {
+    /// Nothing looked at yet: the first entry looks.
+    fn new() -> Self {
+        Self { limit: 0, look_at: 0 }
+    }
+
+    /// Whether `len` more bytes after `end` leave the drive [`KEEP_FREE`],
+    /// with `free` asked when it is time to look.
+    fn allows(&mut self, end: u64, len: u64, free: impl FnOnce() -> Option<u64>) -> bool {
+        let after = end.saturating_add(len);
+        if after > self.look_at {
+            self.limit = free().map_or(end, |free| end.saturating_add(free.saturating_sub(KEEP_FREE)));
+            self.look_at = end.saturating_add(LOOK_EVERY);
+        }
+        after <= self.limit
+    }
 }
 
 fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
@@ -297,7 +377,8 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let data_len = data.metadata()?.len();
     let index_len = index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
-    let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
+    let mut map =
+        IndexMap::with_capacity_and_hasher(whole.min(store.max_entries), Default::default());
     let (mut data_end, mut bad) = (HEADER, 0u64);
     let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
     let mut remaining = whole;
@@ -323,8 +404,12 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
                 continue;
             }
             let key = Key(record[..KEY].try_into().unwrap_or([0; KEY]));
-            // A later record of a key (one stored again after a bad read) wins.
-            map.insert(key, loc);
+            // A later record of a key (one stored again after a bad read)
+            // wins. Past the entry limit (a store written by a build
+            // without one) the rest stay on disk, not in memory.
+            if map.len() < store.max_entries || map.contains_key(&key) {
+                map.insert(key, loc);
+            }
             data_end = data_end.max(loc.offset + loc.record_len());
         }
         remaining -= take;
@@ -374,8 +459,14 @@ fn append_entry(
     entry: &Entry,
     write_buf: &mut Vec<u8>,
 ) -> std::io::Result<WriteOutcome> {
-    if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key) {
-        return Ok(WriteOutcome::Duplicate);
+    {
+        let index = store.index.read().unwrap_or_else(|e| e.into_inner());
+        if index.contains_key(&entry.key) {
+            return Ok(WriteOutcome::Duplicate);
+        }
+        if index.len() >= store.max_entries {
+            return Ok(WriteOutcome::OverCap);
+        }
     }
     let bytes = &entry.bytes.0;
     let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
@@ -439,6 +530,8 @@ fn append_entry(
 /// any write error so late-enqueued entries do not overwrite or spam logs.
 fn write(store: &Store, mut files: Files) {
     let mut write_buf = Vec::new();
+    let mut room = Room::new();
+    let dir = store.data.parent().map(Path::to_path_buf).unwrap_or_default();
     loop {
         let entry = {
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -453,6 +546,24 @@ fn write(store: &Store, mut files: Files) {
                 }
             }
         };
+        let len = (RECORD_HEAD + entry.path.len() + entry.bytes.0.len()) as u64;
+        if !room.allows(files.data_end, len, || {
+            // `u64::MAX` is the storage code's "could not ask": take nothing
+            // rather than fill a drive whose free space is unknown.
+            let free = crate::modules::storage::disk_free(&dir);
+            (free != u64::MAX).then_some(free)
+        }) {
+            if !FULL.swap(true, Relaxed) {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    gb = files.data_end >> 30,
+                    keep_free_gb = KEEP_FREE >> 30,
+                    "dstorage store: its drive is nearly full; nothing more is stored"
+                );
+            }
+            OVER_CAP.fetch_add(1, Relaxed);
+            continue;
+        }
         match append_entry(store, &mut files, &entry, &mut write_buf) {
             Ok(WriteOutcome::Stored) => {}
             Ok(WriteOutcome::Duplicate) => {
@@ -462,7 +573,8 @@ fn write(store: &Store, mut files: Files) {
                 if !FULL.swap(true, Relaxed) {
                     tracing::debug!(
                         cap_gb = store.cap >> 30,
-                        "dstorage store: full (LARP_DSTORAGE_CACHE_GB); nothing more is stored"
+                        max_entries = store.max_entries,
+                        "dstorage store: full (LARP_DSTORAGE_CACHE_GB or the index's entry limit); nothing more is stored"
                     );
                 }
                 OVER_CAP.fetch_add(1, Relaxed);
@@ -472,9 +584,7 @@ fn write(store: &Store, mut files: Files) {
             }
             Err(error) => {
                 tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-                let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-                WRITING.store(false, Release);
-                queue.clear();
+                stop_writing_with(store, &WRITING);
                 return;
             }
         }
@@ -537,21 +647,34 @@ impl Key {
     }
 }
 
+/// Whether a request of `options` decodes (zlib, BCPack or both), and so
+/// is one the store serves and keeps; a plain copy is not.
+fn decodes(options: u64) -> bool {
+    options & (BCPACK | ZLIB) != 0
+}
+
 /// A request the store could serve or keep.
 pub(crate) struct Wanted<'a> {
     key: Key,
     file: &'a FileId,
 }
 
-/// The store's interest in a request: a BCPack request (with or without
-/// zlib) from a file the store can tell apart, while the store is open.
-/// zlib alone is not stored: its inflate is a small part of the requests'
-/// time, and a hit would read more bytes than the source it saves.
+/// The store's interest in a request: a BCPack or zlib request (or both)
+/// from a file the store can tell apart, while the store is open. zlib alone
+/// is stored too: on a 6-core laptop the title asked for ~74,000 zlib
+/// requests a minute, most of them again, and their inflate took a core of
+/// its own beside a CPU the title's recording already filled; a hit reads
+/// more bytes than the source, from the same NVMe drive.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    wanted_in(STATE.load(Acquire), request, file)
+}
+
+/// [`wanted`] with the store in `state`.
+fn wanted_in<'a>(state: u8, request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
+    if !decodes(request.options) {
         return None;
     }
-    match STATE.load(Acquire) {
+    match state {
         LOADING | READY => {}
         _ => return None,
     }
@@ -751,13 +874,7 @@ impl Wanted<'_> {
             path: self.file.path.clone(),
             bytes,
         };
-        let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if !WRITING.load(Acquire) {
-            return;
-        }
-        queue.push_back(entry);
-        drop(queue);
-        store.wake.notify_one();
+        let _ = enqueue_entry(store, &WRITING, entry);
     }
 
     /// The check's result: the stored bytes against a decode of the same
@@ -784,6 +901,7 @@ impl Wanted<'_> {
             );
         }
     }
+
 }
 
 /// The store's line of the diagnostics report.
@@ -800,7 +918,7 @@ pub(crate) fn report() {
     };
     let mb = |b: u64| b as f64 / 1e6;
     tracing::debug!(
-        "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
+        "dstorage store ({state}): BCPack and zlib requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
          already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
          {:.2} GB; checked {}, different {}",
@@ -826,6 +944,100 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GB: u64 = 1 << 30;
+
+    #[test]
+    fn failed_open_drains_queued_entries_and_rejects_late_puts() {
+        let dir = TempDir::new("failed-open");
+        let store = Store::new(&dir.0, 64 << 20);
+        let state = AtomicU8::new(LOADING);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("G:\\data\\stream.rpf");
+
+        for i in 0..3u64 {
+            let entry = make_entry(&file, i * 0x1000, vec![0xAB; 4096]);
+            assert!(enqueue_entry(&store, &writing, entry));
+        }
+        assert_eq!(store.queue.lock().unwrap().len(), 3);
+
+        fail_open_with(&store, &state, &writing);
+        assert_eq!(state.load(Acquire), FAILED);
+        assert!(!writing.load(Acquire));
+        assert!(store.queue.lock().unwrap().is_empty());
+
+        // A worker that already passed `keep()` before open failed must not
+        // leave an orphaned entry behind in `store.queue`.
+        let late = make_entry(&file, 0x9000, vec![0xCD; 8192]);
+        assert!(!enqueue_entry(&store, &writing, late));
+        assert!(store.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_enqueue_and_fail_open_never_leaves_orphaned_entries() {
+        let dir = TempDir::new("failed-open-race");
+        let store = Store::new(&dir.0, 64 << 20);
+        let state = AtomicU8::new(LOADING);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("G:\\data\\race.rpf");
+
+        std::thread::scope(|s| {
+            for t in 0..4u64 {
+                let store = &store;
+                let writing = &writing;
+                let file = &file;
+                s.spawn(move || {
+                    for i in 0..64u64 {
+                        let entry = make_entry(file, (t << 16) + i, vec![t as u8; 512]);
+                        let _ = enqueue_entry(store, writing, entry);
+                    }
+                });
+            }
+            s.spawn(|| {
+                std::thread::yield_now();
+                fail_open_with(&store, &state, &writing);
+            });
+        });
+
+        assert_eq!(state.load(Acquire), FAILED);
+        assert!(!writing.load(Acquire));
+        assert!(store.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_store_leaves_its_drive_keep_free() {
+        // 12 GB free with 3 GB stored: 2 GB more may go, the rest stays free.
+        let mut room = Room::new();
+        assert!(room.allows(3 * GB, GB, || Some(12 * GB)));
+        assert!(room.allows(3 * GB + (64 << 20), 128 << 20, || unreachable!("looked again too soon")));
+        let mut room = Room::new();
+        assert!(!room.allows(3 * GB, 2 * GB + 1, || Some(12 * GB)));
+        // Already short of KEEP_FREE: nothing more.
+        let mut room = Room::new();
+        assert!(!room.allows(0, 1, || Some(KEEP_FREE - 1)));
+    }
+
+    #[test]
+    fn free_space_is_looked_at_again_after_look_every() {
+        let mut room = Room::new();
+        let mut looks = 0;
+        let mut free = |gb: u64| {
+            looks += 1;
+            Some(gb * GB)
+        };
+        assert!(room.allows(0, 1 << 20, || free(100)));
+        // Within LOOK_EVERY of the last look: the limit then still holds.
+        assert!(room.allows(LOOK_EVERY - (1 << 20), 1 << 20, || free(0)));
+        // Past it: the drive has filled up from elsewhere since.
+        assert!(!room.allows(LOOK_EVERY, 1 << 20, || free(KEEP_FREE / GB)));
+        assert_eq!(looks, 2);
+    }
+
+    #[test]
+    fn a_drive_whose_free_space_is_unknown_takes_nothing_more() {
+        let mut room = Room::new();
+        assert!(!room.allows(5 * GB, 1, || None));
+    }
 
     struct TempDir(PathBuf);
 
@@ -868,9 +1080,9 @@ mod tests {
         }
     }
 
-    fn fake_key(file: &FileId, offset: u64, len: u32) -> Key {
-        let req = Request {
-            options: BCPACK,
+    fn fake_request(options: u64, offset: u64, len: u32) -> Request {
+        Request {
+            options,
             destination: std::ptr::null_mut(),
             _page_offset: 0,
             destination_size: len,
@@ -880,8 +1092,11 @@ mod tests {
             intermediate_size: 0,
             tag: 0,
             name: std::ptr::null(),
-        };
-        Key::of(file, &req)
+        }
+    }
+
+    fn fake_key(file: &FileId, offset: u64, len: u32) -> Key {
+        Key::of(file, &fake_request(BCPACK, offset, len))
     }
 
     fn make_entry(file: &FileId, offset: u64, payload: Vec<u8>) -> Entry {
@@ -892,6 +1107,35 @@ mod tests {
             path: file.path.clone(),
             bytes: Kept(payload),
         }
+    }
+
+    #[test]
+    fn zlib_alone_bcpack_and_both_are_stored_a_plain_copy_is_not() {
+        assert!(decodes(ZLIB));
+        assert!(decodes(BCPACK));
+        assert!(decodes(ZLIB | BCPACK));
+        assert!(!decodes(0));
+        assert!(!decodes(MEMORY_SOURCE));
+    }
+
+    /// The whole gate, not only `decodes`: a zlib-only request from a known
+    /// file is wanted while the store is open, under a key of its own.
+    #[test]
+    fn a_zlib_only_request_from_a_known_file_is_wanted() {
+        let file = fake_file(r"C:\game\a.rpf");
+        let zlib = fake_request(ZLIB, 4096, 8192);
+        for state in [LOADING, READY] {
+            let w = wanted_in(state, &zlib, Some(&file)).expect("zlib alone is wanted");
+            assert!(w.key == Key::of(&file, &zlib));
+            assert!(w.key != fake_key(&file, 4096, 8192), "BCPack keys apart");
+        }
+        assert!(wanted_in(READY, &fake_request(BCPACK | ZLIB, 0, 64), Some(&file)).is_some());
+        assert!(wanted_in(READY, &fake_request(0, 0, 64), Some(&file)).is_none());
+        let from_memory = fake_request(ZLIB | MEMORY_SOURCE, 0, 64);
+        assert!(wanted_in(READY, &from_memory, Some(&file)).is_none());
+        assert!(wanted_in(READY, &zlib, None).is_none());
+        assert!(wanted_in(FAILED, &zlib, Some(&file)).is_none());
+        assert!(wanted_in(OFF, &zlib, Some(&file)).is_none());
     }
 
     #[test]
@@ -950,6 +1194,84 @@ mod tests {
         assert_eq!(reloaded_files.data_end, expected_data_end);
         assert_eq!(w_small.get_from(&reloaded).expect("reloaded small").bytes(), small.as_slice());
         assert_eq!(w_large.get_from(&reloaded).expect("reloaded large").bytes(), large.as_slice());
+    }
+
+    /// The index holds at most `max_entries`, however much room the data
+    /// cap leaves: past it nothing more is stored, and a store with more
+    /// (written without the limit) loads only that many into memory.
+    #[test]
+    fn index_entries_are_limited_apart_from_the_data_cap() {
+        // What `MAX_ENTRIES`' memory bound counts an entry as.
+        assert_eq!(std::mem::size_of::<(Key, Loc)>(), 72);
+
+        let dir = TempDir::new("entry-limit");
+        let file = fake_file("G:\\data\\small.rpf");
+        let entries: Vec<Entry> = (0..5u64)
+            .map(|i| make_entry(&file, 0x1000 * (i + 1), vec![i as u8; 64]))
+            .collect();
+        let mut write_buf = Vec::new();
+
+        // Written without a limit (as before it), then limited to 3.
+        let unlimited = Store::new(&dir.0, 64 << 20);
+        let mut files = load(&unlimited, &dir.0).expect("load new store");
+        for e in &entries {
+            assert!(matches!(
+                append_entry(&unlimited, &mut files, e, &mut write_buf).expect("write"),
+                WriteOutcome::Stored
+            ));
+        }
+        let data_end = files.data_end;
+        drop(files);
+        READER.with(|c| c.borrow_mut().open = None);
+
+        let mut limited = Store::new(&dir.0, 64 << 20);
+        limited.max_entries = 3;
+        let mut files = load(&limited, &dir.0).expect("reload limited");
+        assert_eq!(
+            limited.index.read().unwrap().len(),
+            3,
+            "only the limit is held in memory"
+        );
+        assert_eq!(
+            files.data_end, data_end,
+            "records past the limit are kept on disk, not overwritten"
+        );
+        let held = Wanted {
+            key: entries[0].key,
+            file: &file,
+        };
+        assert_eq!(
+            held.get_from(&limited).expect("a held entry").bytes(),
+            &[0u8; 64][..]
+        );
+
+        let more = make_entry(&file, 0x9000, vec![9; 64]);
+        assert!(matches!(
+            append_entry(&limited, &mut files, &more, &mut write_buf).expect("over the limit"),
+            WriteOutcome::OverCap
+        ));
+        assert!(matches!(
+            append_entry(&limited, &mut files, &entries[1], &mut write_buf).expect("a held key"),
+            WriteOutcome::Duplicate
+        ));
+        assert_eq!(files.data_end, data_end, "nothing written past the limit");
+
+        // A fresh store with room under the data cap still stops at the limit.
+        let dir = TempDir::new("entry-limit-fresh");
+        let mut fresh = Store::new(&dir.0, 64 << 20);
+        fresh.max_entries = 2;
+        let mut files = load(&fresh, &dir.0).expect("load fresh");
+        let outcomes: Vec<bool> = entries
+            .iter()
+            .map(|e| {
+                matches!(
+                    append_entry(&fresh, &mut files, e, &mut write_buf).expect("write"),
+                    WriteOutcome::Stored
+                )
+            })
+            .collect();
+        assert_eq!(outcomes, [true, true, false, false, false]);
+        assert_eq!(fresh.index.read().unwrap().len(), 2);
     }
 
     #[test]
