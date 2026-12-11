@@ -867,8 +867,18 @@ impl Layout {
             for z in 0..depth {
                 let (s, _) = self.split(first + z);
                 let base = u64::from(s) * self.slice_size + m.offset;
+                let linear_z = z as usize * depth_pitch;
+                // Batching small surfaces avoids one memcpy per row. Keep
+                // large copies row-wise: bulk memcpy regressed the 1080p
+                // benchmark.
+                const MAX_BATCH: usize = 64 * 1024;
+                let slice_len = bytes.saturating_mul(m.height as usize);
+                if m.pitch == m.width && row_pitch == bytes && slice_len <= MAX_BATCH {
+                    copy_run::<DETILE>(src, dst, base as usize, linear_z, slice_len);
+                    continue;
+                }
                 for y in 0..m.height {
-                    let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                    let linear_row = linear_z + y as usize * row_pitch;
                     let tiled_row = (base + u64::from(y) * u64::from(m.pitch) * n as u64) as usize;
                     copy_run::<DETILE>(src, dst, tiled_row, linear_row, bytes);
                 }
