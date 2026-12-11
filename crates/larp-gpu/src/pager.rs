@@ -168,7 +168,8 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 
 /// The target for scaling streaming categories. Use the explicit target when
 /// present. For an adapter under 10 GiB, otherwise use a third of the lesser
-/// of its dedicated memory and the current process budget, rounded to 64 KiB.
+/// of its dedicated memory and the current process budget (or of dedicated
+/// memory alone when the process budget reads 0), rounded to 64 KiB.
 fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
@@ -176,7 +177,11 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    // A process budget of 0 can mean the DXGI figures were unavailable or
+    // the live budget is exhausted; a third of dedicated memory is the safe
+    // direction in both cases.
+    let effective = if process_budget == 0 { physical } else { process_budget.min(physical) };
+    (effective / 3) & !0xFFFF
 }
 
 /// The target the launch asked for (`larp run --stream-budget`) lowers
@@ -1704,6 +1709,9 @@ mod tests {
         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30), 0);
         assert_eq!(auto_category_target(0, 10 << 30, 10 << 30), 0);
         assert_eq!(auto_category_target(0, 16 << 30, 16 << 30), 0);
+        // Process budget unavailable on a <10 GiB card: fall back to a
+        // third of dedicated memory.
+        assert_eq!(auto_category_target(0, 0, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
         assert_eq!(auto_category_target(0, 0, 0), 0);
         assert_eq!(auto_category_target(0, 8 << 30, 0), 0);
     }
