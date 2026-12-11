@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -278,6 +279,27 @@ extern "system" fn completed(this: This) -> u64 {
 pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
+/// `DXGI_ERROR_DEVICE_REMOVED`: the bounded null-event wait's escape when the
+/// host device is gone, so a fence nothing will ever signal cannot block
+/// forever.
+const DXGI_ERROR_DEVICE_REMOVED: HRESULT = 0x887A_0005u32 as i32;
+
+/// One slice of the bounded null-event wait: the longest it can take to notice
+/// a removed host device.
+const NULL_EVENT_SLICE: Duration = Duration::from_secs(1);
+
+/// Whether the host device is gone, for the bounded null-event wait. Answers
+/// `false` before a host exists: nothing can have removed it then, and this
+/// must not create one (`host()` would).
+#[cold]
+fn host_device_removed() -> bool {
+    let Some(host) = crate::host::host_if_initialized() else {
+        return false;
+    };
+    // SAFETY: a plain query on the published device.
+    unsafe { host.device.GetDeviceRemovedReason() }.is_err()
+}
+
 impl Fence {
     /// Blocks until `self.value` reaches at least `value` (`SetEventOnCompletion`
     /// with a null event handle). Uses the lock-free `rewind_seq` + `value` fast
@@ -285,6 +307,20 @@ impl Fence {
     /// without holding `self.waiters`, then waits on `self.changed` under
     /// `self.waiters` so signals from [`set`] cannot be lost.
     fn wait_null_event_with(&self, value: u64, settle: impl FnOnce()) -> HRESULT {
+        self.wait_null_event_checked(value, settle, host_device_removed)
+    }
+
+    /// [`Self::wait_null_event_with`] with an injected removal check, so a
+    /// removed device (whose signal never comes) escapes instead of blocking
+    /// forever. Waits in one-second slices; after each timeout with no value
+    /// change it asks `removed` and, if gone, returns
+    /// `DXGI_ERROR_DEVICE_REMOVED`.
+    fn wait_null_event_checked(
+        &self,
+        value: u64,
+        settle: impl FnOnce(),
+        removed: impl Fn() -> bool,
+    ) -> HRESULT {
         let seq0 = self.rewind_seq.load(Ordering::Acquire);
         if (seq0 & 1) == 0 && self.value.load(Ordering::Acquire) >= value {
             #[cfg(test)]
@@ -306,13 +342,39 @@ impl Fence {
             }
             drop(waiters);
         }
+        // `settle` re-enters `set`, so it never runs under `waiters`.
         settle();
-        let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-        let _waiters = self
-            .changed
-            .wait_while(waiters, |_| self.value.load(Ordering::Acquire) < value)
-            .unwrap_or_else(|e| e.into_inner());
-        S_OK
+        let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.value.load(Ordering::Acquire) >= value {
+                return S_OK;
+            }
+            let (guard, wait) = self
+                .changed
+                .wait_timeout_while(waiters, NULL_EVENT_SLICE, |_| {
+                    self.value.load(Ordering::Acquire) < value
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            waiters = guard;
+            if self.value.load(Ordering::Acquire) >= value {
+                return S_OK;
+            }
+            if wait.timed_out() {
+                // Query the device unlocked (a plain vtable call), then
+                // re-check `value` under `waiters`: a `set` in between
+                // publishes `value` under the lock, so no wake is lost.
+                drop(waiters);
+                if removed() {
+                    tracing::warn!(
+                        wanted = value,
+                        reached = self.value.load(Ordering::Acquire),
+                        "fence: null-event wait escaped a removed device"
+                    );
+                    return DXGI_ERROR_DEVICE_REMOVED;
+                }
+                waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            }
+        }
     }
 }
 
@@ -618,6 +680,53 @@ mod tests {
         });
 
         // Intermediate value below target must not unblock the waiter.
+        set(f.ptr(), 3);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!done.load(Ordering::Acquire));
+
+        set(f.ptr(), 5);
+        assert!(wait_until_true(&done, Duration::from_secs(10)));
+        assert_eq!(waiter.join().unwrap(), S_OK);
+    }
+
+    #[test]
+    fn null_event_wait_escapes_a_removed_device() {
+        let f = Arc::new(TestFence::new(0));
+        let removed = Arc::new(AtomicBool::new(true));
+        let f_w = Arc::clone(&f);
+        let removed_w = Arc::clone(&removed);
+        let start = Instant::now();
+        let waiter = std::thread::spawn(move || {
+            fence(f_w.ptr()).wait_null_event_checked(
+                5,
+                || {},
+                move || removed_w.load(Ordering::Acquire),
+            )
+        });
+
+        // The value never moves; the wait must still end via removal, within a
+        // couple of one-second slices.
+        assert_eq!(waiter.join().unwrap(), DXGI_ERROR_DEVICE_REMOVED);
+        assert_eq!(value(f.ptr()), 0);
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn null_event_wait_still_blocks_while_device_is_live() {
+        let f = Arc::new(TestFence::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let f_w = Arc::clone(&f);
+        let done_w = Arc::clone(&done);
+        let waiter = std::thread::spawn(move || {
+            let hr = fence(f_w.ptr()).wait_null_event_checked(5, || {}, || false);
+            done_w.store(true, Ordering::Release);
+            hr
+        });
+
+        // A clean timeout must not end the wait.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!done.load(Ordering::Acquire));
+
         set(f.ptr(), 3);
         std::thread::sleep(Duration::from_millis(20));
         assert!(!done.load(Ordering::Acquire));
