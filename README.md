@@ -146,6 +146,17 @@ To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before l
 .\vodka.exe prepare-shaders 'F:\Games\Xbox Series Title' --pipelines
 ```
 
+## Brief T-poses or stale character poses
+
+The bindless buffer-view pass runs before the first submission that uses it in
+each frame, rather than at command-list recording time. It can then see late
+descriptor writes, releases, and backing-copy changes without a second pass
+(adapted from [larp-rr #18](https://github.com/rickestrickster/larp/pull/18)).
+Set `LARP_HEAP_PASS_ON_SUBMIT=0` before starting VODKA or its launcher to
+compare with the original recording-time behavior. Try the same repeated
+wardrobe changes and the same cutscene with identical settings and warm
+caches. Compare base frame times, without frame generation.
+
 ## Build from source
 
 Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and Windows SDK, and an x64 DirectX Shader Compiler. This checkout specifies its Rust toolchain in `rust-toolchain.toml`. The packaging script looks for DXC in `DXC`, the Windows Kits, the Vulkan SDK under `C:\VulkanSDK`, and PATH, in that order. Set `DXC` explicitly if you need a specific compiler version.
