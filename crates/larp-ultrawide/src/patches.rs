@@ -1413,5 +1413,27 @@ mod pool_tests {
         // The resolution and aspect patches are still made.
         assert!(hosted.iter().any(|p| p.0 == 0x224352b) && hosted.iter().any(|p| p.0 == super::FALLBACK));
     }
+
+    #[test]
+    fn unhosted_gives_series_s_the_series_x_heap_and_page_count() {
+        // VODKA's capacities (apps/larp hooks) run after this and grow these
+        // Series S sites from the values written here as well as the stock ones.
+        let (s_heap, x_heap) = (0x6186250 + 8 + 16, 0x6186250 + 0x50 + 8 + 16);
+        let read = |at: usize, n: usize| {
+            Some(match at {
+                0x247ad45 => super::hex("b800002005b900000004"),
+                0x1d488ac => super::hex("b890120000"),
+                _ if at == s_heap => 0x4FD0_0000u64.to_le_bytes().to_vec(),
+                _ if at == x_heap => 0x8970_0000u64.to_le_bytes().to_vec(),
+                _ => vec![0; n],
+            })
+        };
+        // 3440x1440 at the default options: pool_px is None.
+        let p = super::resolution((3440, 1440), (5160, 2160), None, false, &read).unwrap();
+        let at = |site: usize| p.iter().filter(|q| q.0 == site).map(|q| q.2.clone()).collect::<Vec<_>>();
+        assert_eq!(at(s_heap), [0x8970_0000u64.to_le_bytes().to_vec()]);
+        assert_eq!(at(0x1d488ac), [super::hex("b8602c0000")]);
+        assert!(at(x_heap).is_empty() && at(0x1d488b1).is_empty());
+    }
 }
 

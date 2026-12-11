@@ -185,6 +185,22 @@ const WC_HEAP: u64 = 0xF000_0000;
 /// (2 GiB): the title turns the count into bytes in 32 bits.
 const ALIAS_PAGES: u32 = 0x8000;
 
+/// The value a capacity site is grown from: the title's own (`stock`), or
+/// the Series X one (`series_x`) where it stands in a Series S site. The
+/// Ultrawide toggle at a size the title lists runs `larp-ultrawide`
+/// unhosted, and that patches before this runs: at the default options it
+/// gives the Series S write-combined heap row and page count the Series X
+/// ones (`larp_ultrawide` patches `resolution`), so those two sites were
+/// not patched here (two of the warnings on issue #299): the Series S
+/// profile with the toggle kept a 2199 MiB heap and a 710 MiB alias pool,
+/// the pool committed whole as it was not the count
+/// `larp_hle::alias_pool_pages` was told. Both sizes are
+/// below this layer's, so growing them is what an untoggled run gets. Any
+/// other value is `stock`, which the patch's compare then refuses.
+fn grown_from<T: Copy + PartialEq>(current: T, stock: T, series_x: T) -> T {
+    if current == series_x { series_x } else { stock }
+}
+
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
 static WC_HEAP_FREE: AtomicUsize = AtomicUsize::new(0);
@@ -268,11 +284,15 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     // SAFETY (every patch below): the table is for this exact image (its
     // hash), mapped at `base`; each patch replaces bytes it compares
     // first with as many, and no title code runs yet.
+    let series_x_heap = c.wc_heap[1].1;
     let heap = c
         .wc_heap
         .iter()
         .filter(|&&(rva, size)| match unsafe {
-            larp_loader::patch(base + rva, &size.to_le_bytes(), &WC_HEAP.to_le_bytes())
+            // SAFETY (the read): eight bytes of the mapped image's table.
+            let current = std::ptr::read_unaligned((base + rva) as *const u64);
+            let from = grown_from(current, size, series_x_heap);
+            larp_loader::patch(base + rva, &from.to_le_bytes(), &WC_HEAP.to_le_bytes())
         } {
             Ok(()) => true,
             Err(e) => {
@@ -324,6 +344,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         }
         return;
     }
+    let series_x_pages = c.alias_pages[1].2;
     let pages = c
         .alias_pages
         .iter()
@@ -333,7 +354,16 @@ pub fn capacities(blake3_hex: &str, base: usize) {
                 code[1..].copy_from_slice(&n.to_le_bytes());
                 code
             };
-            match unsafe { larp_loader::patch(base + rva, &code(count), &code(ALIAS_PAGES)) } {
+            // SAFETY (the read): five bytes of the mapped image's code. Another
+            // opcode is left to the patch's compare, which refuses it.
+            let current = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, 5) };
+            let from = match current {
+                [op, n @ ..] if *op == opcode => {
+                    grown_from(u32::from_le_bytes([n[0], n[1], n[2], n[3]]), count, series_x_pages)
+                }
+                _ => count,
+            };
+            match unsafe { larp_loader::patch(base + rva, &code(from), &code(ALIAS_PAGES)) } {
                 Ok(()) => true,
                 Err(e) => {
                     tracing::warn!("hook: alias pool page count at title+{rva:#x} not patched: {e}");
@@ -2950,5 +2980,47 @@ mod backbuffer_budget_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::{ALIAS_PAGES, WC_HEAP, grown_from};
+
+    const S_HEAP: u64 = 0x4FD0_0000;
+    const X_HEAP: u64 = 0x8970_0000;
+    const S_PAGES: u32 = 0x1290;
+    const X_PAGES: u32 = 0x2C60;
+
+    #[test]
+    fn stock_sites_grow_from_the_stock_value() {
+        assert_eq!(grown_from(S_HEAP, S_HEAP, X_HEAP), S_HEAP);
+        assert_eq!(grown_from(X_HEAP, X_HEAP, X_HEAP), X_HEAP);
+        assert_eq!(grown_from(S_PAGES, S_PAGES, X_PAGES), S_PAGES);
+        assert_eq!(grown_from(X_PAGES, X_PAGES, X_PAGES), X_PAGES);
+    }
+
+    #[test]
+    fn series_s_sites_the_toggle_gave_series_x_values_grow_from_those() {
+        // larp-ultrawide unhosted (3440x1440, default options) copies the
+        // Series X heap row and page count into the Series S ones.
+        assert_eq!(grown_from(X_HEAP, S_HEAP, X_HEAP), X_HEAP);
+        assert_eq!(grown_from(X_PAGES, S_PAGES, X_PAGES), X_PAGES);
+    }
+
+    #[test]
+    fn any_other_value_is_left_to_the_compare() {
+        // A Series X row larp-ultrawide scaled past 4K, or this layer's own
+        // size: the stock value is expected, so the patch refuses it.
+        assert_eq!(grown_from(0xB760_0000, X_HEAP, X_HEAP), X_HEAP);
+        assert_eq!(grown_from(WC_HEAP, S_HEAP, X_HEAP), S_HEAP);
+        assert_eq!(grown_from(ALIAS_PAGES, S_PAGES, X_PAGES), S_PAGES);
+        assert_eq!(grown_from(0x1000, S_PAGES, X_PAGES), S_PAGES);
+    }
+
+    #[test]
+    fn the_toggle_values_are_still_below_this_layers() {
+        assert!(X_HEAP < WC_HEAP);
+        assert!(X_PAGES < ALIAS_PAGES);
     }
 }
