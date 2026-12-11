@@ -170,6 +170,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fast-bcpack"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06ede0197d98b37e39631b5b4545f5feb6b185181510eb0d0cffb8a17b202c70"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -253,6 +259,9 @@ dependencies = [
 [[package]]
 name = "larp-formats"
 version = "0.1.0"
+dependencies = [
+ "fast-bcpack",
+]
 
 [[package]]
 name = "larp-game"
