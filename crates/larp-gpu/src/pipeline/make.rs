@@ -164,7 +164,10 @@ impl Pending {
                     }
                     _ => true,
                 };
-                if made.is_some() || passed {
+                // A compute pipeline is never passed over (`warming`), so the
+                // manifest would never read its entry: it is not noted. (Nor is
+                // it ever passed over to the `make` below.)
+                if (made.is_some() || passed) && !self.computes() {
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
                 } else if !checked {
                     super::manifest::forget(&self.key);
