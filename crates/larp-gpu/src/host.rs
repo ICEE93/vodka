@@ -5124,8 +5124,8 @@ thread_local! {
     /// and ahead of the submission's lists ([`Host::card_before`]).
     static CARD_COPIES: std::cell::RefCell<Vec<CardCopy>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The submitting thread's plan for the submission it prepares.
-    static PLANNED: std::cell::RefCell<std::collections::HashMap<usize, Planned>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static PLANNED: std::cell::RefCell<FastMap<usize, Planned>> =
+        std::cell::RefCell::new(FastMap::default());
 }
 
 /// Whether the submission's plan takes `step` to the card.
@@ -5165,23 +5165,70 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
     }
 }
 
+/// A step of a submission as [`plan_card_order`] sees it: its list, its step
+/// address, kind, the title bytes it touches, the copy pointer it names.
+/// Kinds: 0 copy (and its source second), 1 fill, 2 refresh, 3 other reads,
+/// 4 shader writes, 5 a step that may write title memory anywhere.
+struct PlanItem {
+    list: usize,
+    step_idx: usize,
+    at: usize,
+    kind: u8,
+    from: usize,
+    to: usize,
+    src: usize,
+    shadow_ptr: usize,
+}
+
+/// The submitting thread's buffers for one plan ([`plan_card_order`]), kept
+/// from submission to submission: the submission's steps, the buffers its
+/// card copies read and write, the flights' copies, the owners of `by_copy`'s
+/// ranges, and the plan itself.
+#[derive(Default)]
+struct PlanScratch {
+    items: Vec<PlanItem>,
+    reads: Vec<usize>,
+    writes: Vec<usize>,
+    owners: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)>,
+    groups: Vec<(usize, usize, usize)>,
+    plan: FastMap<usize, Planned>,
+}
+
 /// a flight's writes now.
 fn plan_card_order(runs: &[&HostList]) {
     let _zone = larp_tracy::zone!("plan_card_order");
-    use std::sync::Arc;
-    PLANNED.with(|p| p.borrow_mut().clear());
+    PLANNED.with(|p| p.borrow_mut().reuse());
     CARD_COPIES.with(|c| c.borrow_mut().clear());
     if !(copy_late() || refresh_late() || fill_late()) {
         return;
     }
+    thread_local! {
+        /// Kept for the next submission, taken out only while it plans: a
+        /// call re-entering here gets an empty one, as it would have.
+        static PLAN_SCRATCH: std::cell::RefCell<PlanScratch> =
+            std::cell::RefCell::new(PlanScratch::default());
+    }
+    let mut scratch = PLAN_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    plan_card_order_in(runs, &mut scratch);
+    PLAN_SCRATCH.with(|s| *s.borrow_mut() = scratch);
+}
+
+fn plan_card_order_in(runs: &[&HostList], scratch: &mut PlanScratch) {
+    use std::sync::Arc;
+    let PlanScratch { items, reads, writes, owners, groups, plan } = scratch;
+    // The thread's buffers, emptied for this submission.
+    items.clear();
+    reads.clear();
+    writes.clear();
+    owners.clear();
+    plan.clear();
     // The card copies go in a list of the card's own work.
     let card = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    let (written, by_copy, owners) = {
+    let (written, by_copy) = {
         let line = line();
         if line.written.is_empty() {
             return;
         }
-        let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
         for item in &line.line {
             if let Late::Run(flight) = item {
                 // (Closed ranges count as the copy's they came from.)
@@ -5193,28 +5240,14 @@ fn plan_card_order(runs: &[&HostList]) {
                 }
             }
         }
-        (line.written.clone(), line.by_copy.clone(), owners)
+        (line.written.clone(), line.by_copy.clone())
     };
     let any_written = |from: usize, to: usize| touches(&written, from, to);
-    // The steps, one list after another: (list, step index, step address, kind,
-    // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
-    // (and its source second), 1 fill, 2 refresh, 3 other reads, 4 shader
-    // writes, 5 a step that may write title memory anywhere.
-    struct Item {
-        list: usize,
-        step_idx: usize,
-        at: usize,
-        kind: u8,
-        from: usize,
-        to: usize,
-        src: usize,
-        shadow_ptr: usize,
-    }
-    let mut items: Vec<Item> = Vec::new();
+    // The steps, one list after another (into the thread's buffer).
     for (i, list) in runs.iter().enumerate() {
         for (step_idx, step) in list.deferred().copies.iter().enumerate() {
             let at = step as *const Step as usize;
-            let item = |kind, from, len, src, shadow_ptr| Item {
+            let item = |kind, from, len, src, shadow_ptr| PlanItem {
                 list: i,
                 step_idx,
                 at,
@@ -5256,21 +5289,17 @@ fn plan_card_order(runs: &[&HostList]) {
         let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
     }
-    let one_owner = |from: usize, to: usize| -> Option<usize> {
-        let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
-        let first = owners.next()?;
-        owners.all(|o| o == first).then_some(first)
-    };
+    // The owners of `by_copy`'s ranges, one joined, in-order run of it each
+    // (it is sorted by owner, [`join_copy_ranges`]): asked which copy writes
+    // a range in O(log n) per copy instead of walking every range.
+    copy_owner_groups(&by_copy, groups);
     // (Not the fed heap: the layer puts no copy of its own into it.)
     let usable = |c: &crate::shadow::Shadow, from: usize, len: usize| {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
     };
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
-    let mut plan: std::collections::HashMap<usize, Planned> = std::collections::HashMap::new();
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
-    let mut reads: Vec<usize> = Vec::new();
-    let mut writes: Vec<usize> = Vec::new();
     fn take(reads: &mut Vec<usize>, writes: &mut Vec<usize>, from: &[usize], to: usize) -> bool {
         if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
             return false;
@@ -5286,7 +5315,7 @@ fn plan_card_order(runs: &[&HostList]) {
                 if !any_written(src, src + len) {
                     continue;
                 }
-                if let Some(owner) = one_owner(src, src + len)
+                if let Some(owner) = one_owner(groups, &by_copy, src, src + len)
                     && let Some(shadow) = crate::shadow::find(src as u64, len as u64)
                     && key(&shadow) == owner
                     && usable(&shadow, src, len)
@@ -5316,7 +5345,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     if !usable(&source, src, len) || !usable(&dest, dst, len) || key(&source) == key(&dest) {
                         return Err("the fed heap's copy, too short, or the same copy");
                     }
-                    if by_copy.iter().any(|&(o, a, b)| a < src + len && src < b && o != key(&source)) {
+                    if writes_other(groups, &by_copy, key(&source), src, src + len) {
                         return Err("another copy's shaders write its source");
                     }
                     // The other steps over the destination's bytes. One before
@@ -5377,7 +5406,7 @@ fn plan_card_order(runs: &[&HostList]) {
                         return Err("its copies meet another card copy of the list");
                     }
                     for &to in &tos {
-                        take(&mut reads, &mut writes, &[key(&source)], to);
+                        take(reads, writes, &[key(&source)], to);
                     }
                     Ok(Planned::Copy(source, dest, src, len, extra))
                 })();
@@ -5418,7 +5447,7 @@ fn plan_card_order(runs: &[&HostList]) {
                         if o == 0 {
                             return Err("a read-back writes those bytes");
                         }
-                        if by_copy.iter().any(|&(p, c, d)| p != o && c < b && a < d) {
+                        if writes_other(groups, &by_copy, o, a, b) {
                             return Err("two copies' shaders write the same bytes");
                         }
                         let source = owners.iter().find(|w| w.0 == o).map(|w| w.1.clone()).ok_or("the writing flight is being landed")?;
@@ -5431,7 +5460,7 @@ fn plan_card_order(runs: &[&HostList]) {
                         sources.push(o);
                         pieces.push((source, a, b));
                     }
-                    if !take(&mut reads, &mut writes, &sources, mine) {
+                    if !take(reads, writes, &sources, mine) {
                         return Err("its copies meet another card copy of the list");
                     }
                     Ok(Planned::Refresh(pieces))
@@ -5450,7 +5479,11 @@ fn plan_card_order(runs: &[&HostList]) {
             _ => {}
         }
     }
-    PLANNED.with(|p| *p.borrow_mut() = plan);
+    PLANNED.with(|p| std::mem::swap(&mut *p.borrow_mut(), plan));
+    // Keep the buffers for the next submission but let go of the shadows now:
+    // the old locals dropped them at plan_card_order_in's return, and holding
+    // Arcs in the scratch defers Shadow::let_go_idle's strong_count sweep.
+    owners.clear();
 }
 
 /// After the submission's write-watch asking: takes off the plan
@@ -5579,6 +5612,113 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     }
     let at = ranges.partition_point(|r| r.1 <= from);
     ranges.get(at).is_some_and(|r| r.0 < to)
+}
+
+/// The owner groups of `by_copy`: `(owner, start, end)` into it, an owner's
+/// joined ranges one in-order run ([`join_copy_ranges`] sorts and joins
+/// them per owner). Asked instead of walking every range each time.
+fn copy_owner_groups(by_copy: &[(usize, usize, usize)], groups: &mut Vec<(usize, usize, usize)>) {
+    groups.clear();
+    for (i, &(owner, _, _)) in by_copy.iter().enumerate() {
+        match groups.last_mut() {
+            Some((o, _, end)) if *o == owner => *end = i + 1,
+            _ => groups.push((owner, i, i + 1)),
+        }
+    }
+}
+
+/// Whether one of `ranges` (in order, not overlapping) touches `[from, to)`.
+fn ranges_touch(ranges: &[(usize, usize, usize)], from: usize, to: usize) -> bool {
+    let at = ranges.partition_point(|r| r.2 <= from);
+    ranges.get(at).is_some_and(|r| r.1 < to)
+}
+
+/// The one owner of the ranges of `by_copy` (grouped by `groups`) that touch
+/// `[from, to)`, if they are all one owner's.
+fn one_owner(groups: &[(usize, usize, usize)], by_copy: &[(usize, usize, usize)], from: usize, to: usize) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    for &(owner, start, end) in groups {
+        if !ranges_touch(&by_copy[start..end], from, to) {
+            continue;
+        }
+        match found {
+            None => found = Some(owner),
+            Some(first) if first == owner => {}
+            Some(_) => return None,
+        }
+    }
+    found
+}
+
+/// Whether a copy other than `owner` has a range of `by_copy` (grouped by
+/// `groups`) that touches `[from, to)`.
+fn writes_other(groups: &[(usize, usize, usize)], by_copy: &[(usize, usize, usize)], owner: usize, from: usize, to: usize) -> bool {
+    groups.iter().any(|&(o, start, end)| o != owner && ranges_touch(&by_copy[start..end], from, to))
+}
+
+#[cfg(test)]
+mod plan_order_tests {
+    use super::*;
+
+    /// How [`one_owner`] was asked before [`copy_owner_groups`]: by walking
+    /// every range of the line.
+    fn one_owner_walk(by_copy: &[(usize, usize, usize)], from: usize, to: usize) -> Option<usize> {
+        let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
+        let first = owners.next()?;
+        owners.all(|o| o == first).then_some(first)
+    }
+
+    /// How `writes_other` was asked before [`copy_owner_groups`].
+    fn writes_other_walk(by_copy: &[(usize, usize, usize)], owner: usize, from: usize, to: usize) -> bool {
+        by_copy.iter().any(|&(o, a, b)| a < to && from < b && o != owner)
+    }
+
+    /// As the line has them ([`join_copy_ranges`]: sorted, joined per owner).
+    fn joined(ranges: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize)> {
+        let mut line = Vec::new();
+        join_copy_ranges(&mut line, ranges.iter().copied());
+        line
+    }
+
+    #[test]
+    fn the_owner_groups_answer_as_the_walk_did() {
+        let cases: &[&[(usize, usize, usize)]] = &[
+            &[],
+            &[(7, 0x100, 0x200)],
+            &[(7, 0x100, 0x200), (7, 0x200, 0x300)],
+            &[(7, 0x100, 0x200), (7, 0x300, 0x400)],
+            // Two owners over one range, and over separate ones.
+            &[(7, 0x100, 0x200), (9, 0x180, 0x280)],
+            &[(7, 0x100, 0x200), (9, 0x200, 0x300)],
+            &[(0, 0x100, 0x200), (7, 0x100, 0x200)],
+            &[(7, 0x100, 0x200), (9, 0x400, 0x500)],
+            &[(3, 0x100, 0x180), (7, 0x180, 0x200), (9, 0x200, 0x280), (7, 0x280, 0x300)],
+        ];
+        let probes = [
+            0x0, 0x80, 0x100, 0x140, 0x180, 0x1ff, 0x200, 0x240, 0x27f, 0x280, 0x2ff, 0x300, 0x400, 0x4ff, 0x500, 0x600,
+        ];
+        let mut groups = Vec::new();
+        for case in cases {
+            let line = joined(case);
+            copy_owner_groups(&line, &mut groups);
+            for &from in &probes {
+                for &to in &probes {
+                    assert_eq!(
+                        one_owner(&groups, &line, from, to),
+                        one_owner_walk(&line, from, to),
+                        "{case:?} {from:#x}..{to:#x}"
+                    );
+                    for owner in [0, 3, 7, 9, 11] {
+                        assert_eq!(
+                            writes_other(&groups, &line, owner, from, to),
+                            writes_other_walk(&line, owner, from, to),
+                            "{case:?} owner {owner} {from:#x}..{to:#x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Whether `[from, to)` of `copy` overlaps an in-flight write belonging to
