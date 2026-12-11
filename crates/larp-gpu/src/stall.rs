@@ -216,24 +216,35 @@ pub(crate) fn notes() -> [u64; 2] {
     })
 }
 
-/// The thread that last took a lock of [`crate::watch`] (0 the guards', 1
-/// the journal's), and when ([`COARSE`]).
+/// The thread that took a lock of [`crate::watch`] (0 the guards', 1 the
+/// journal's) during the last [`COARSE`] tick it was taken in, and when.
 pub(crate) static TAKER: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
 
-/// This thread took lock `which` of [`TAKER`]. Stored only where it
-/// changes: a thread that takes the lock again and again within the same
-/// tenth of a second reads the line and leaves it shared.
+/// Whether a taker note of `now` replaces one of `prev`: only when the
+/// coarse clock has moved on, so a thread that takes the lock again and
+/// again within the same tenth of a second neither reads the thread's id
+/// nor writes the line (it stays shared).
+fn stale(prev: u64, now: u64) -> bool {
+    prev != now
+}
+
+/// This thread took lock `which` of [`TAKER`]. The time is checked first
+/// and alone: within one coarse tick the earlier taker of the two is kept
+/// (the report still names a thread and a time), which is what keeps the
+/// line shared on the fast path.
 pub(crate) fn took(which: usize) {
     #[cfg(feature = "diagnostics")]
     if let Some(s) = slot() {
         s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
     }
-    let (thread, at) = (u64::from(thread_id()), coarse());
+    let at = coarse();
+    if !stale(TAKER[which][1].load(Relaxed), at) {
+        return;
+    }
+    TAKER[which][1].store(at, Relaxed);
+    let thread = u64::from(thread_id());
     if TAKER[which][0].load(Relaxed) != thread {
         TAKER[which][0].store(thread, Relaxed);
-    }
-    if TAKER[which][1].load(Relaxed) != at {
-        TAKER[which][1].store(at, Relaxed);
     }
 }
 
@@ -396,5 +407,20 @@ pub(crate) fn say(why: &str) {
     tracing::warn!("{head}");
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stale;
+
+    #[test]
+    fn a_taker_note_survives_its_own_coarse_tick() {
+        // Same tick: no store, so no id read and no line taken.
+        assert!(!stale(1_000, 1_000));
+        // The tick moved: the first taker of the new tick writes.
+        assert!(stale(1_000, 1_100));
+        // The clock going backwards (a fresh `now_ms` base) still stores.
+        assert!(stale(1_100, 0));
     }
 }
