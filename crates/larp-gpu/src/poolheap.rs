@@ -48,13 +48,18 @@
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`); with room, nothing here is used.
 //!
-//! Lock order: [`STATE`] is taken under a texture's own lock
+//! Lock order: [`LAYOUT`] then [`STATE`], both under a texture's own lock
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
-//! lock of `crate::shadow`'s held. Under it only the reservations' lock
-//! (`crate::regions`) is taken, and `larp_hle`'s table of pages is
-//! asked without waiting for it. A place is fixed per member and nothing
-//! is reserved by asking: a copy made and let go unused (another thread's
-//! was stored first) leaves nothing behind.
+//! lock of `crate::shadow`'s held. `STATE` is held only to read or change
+//! the members and layouts, never across a call to the host's driver: a
+//! layout is built under [`LAYOUT`] from a copy of the members with `STATE`
+//! let go, then installed, and a caller that finds a layout joins it. Under
+//! `LAYOUT` the reservations' lock (`crate::regions`) is taken, the heaps of
+//! the layouts a new placement replaces are put at the lowest residency
+//! priority before the new ones are made, and `larp_hle`'s table of pages is
+//! asked without waiting for it. A place is fixed per member and nothing is
+//! reserved by asking: a copy made and let go unused (another thread's was
+//! stored first) leaves nothing behind.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -73,6 +78,7 @@ use windows::core::Interface;
 const PAGE: usize = 64 << 10;
 
 /// A title object at an address of the pool.
+#[derive(Clone)]
 struct Member {
     /// The object (several may be made at one address; the last is the
     /// member).
@@ -116,6 +122,12 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// One reservation's layout built at a time. Taken before [`STATE`]: the
+/// build's host calls are made with `STATE` let go and re-taken only to
+/// install, and a builder that finds a layout another one installed joins it
+/// rather than making a heap of its own.
+static LAYOUT: Mutex<()> = Mutex::new(());
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -415,6 +427,9 @@ fn track_heap(heap: &ID3D12Heap, bytes: u64) {
 /// memory instead: a frame a second, with no way back. At MINIMUM it is the
 /// first thing the system moves off the card; [`second`] then lets go of
 /// what holds it.
+///
+/// Called with `STATE` let go: a heap's `GetDesc` and `SetResidencyPriority`
+/// are host calls.
 fn left_behind(layouts: &[Layout]) {
     let heaps: Vec<&ID3D12Heap> = layouts.iter().flat_map(|l| &l.heaps).collect();
     if heaps.is_empty() {
@@ -470,50 +485,147 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
+/// What the layouts now hold for a member: where to join, that its layout is
+/// there but not for it, or that a layout is to be built.
+enum Found<'a> {
+    Placed(&'a Layout, &'a Place),
+    /// The reservation is laid out but does not have the address, or has it
+    /// of another description (counted): the copy gets memory of its own.
+    LayoutExists,
+    NoLayout,
+}
+
+/// Looks for a place in the layouts of `s`.
+fn join<'a>(s: &'a State, address: usize, desc: &D3D12_RESOURCE_DESC, range: (usize, usize), placement: u64) -> Found<'a> {
+    let Some(layout) = s.layouts.iter().find(|l| l.range == range && l.placement == placement) else {
+        return Found::NoLayout;
+    };
+    let Some(place) = layout.places.get(&address) else {
+        COUNT[LATE].fetch_add(1, Relaxed);
+        return Found::LayoutExists;
+    };
+    if !same(&place.desc, desc) {
+        COUNT[UNLIKE].fetch_add(1, Relaxed);
+        return Found::LayoutExists;
+    }
+    Found::Placed(layout, place)
+}
+
+enum Existing {
+    Placed((ID3D12Heap, u64)),
+    LayoutExists,
+    NoLayout,
+}
+
+/// [`join`] with `STATE` taken: what a caller asks before it builds (and a
+/// builder asks again once it holds `LAYOUT`).
+fn existing(address: usize, desc: &D3D12_RESOURCE_DESC, range: (usize, usize), placement: u64) -> Existing {
+    let g = state();
+    let Some(s) = g.as_ref() else { return Existing::NoLayout };
+    match join(s, address, desc, range, placement) {
+        Found::Placed(layout, place) => Existing::Placed((layout.heaps[place.heap].clone(), place.offset)),
+        Found::LayoutExists => Existing::LayoutExists,
+        Found::NoLayout => Existing::NoLayout,
+    }
+}
+
+/// What a caller takes from the lookup made after its build installed a
+/// layout: the place, or none with why (counted). A reservation with no
+/// layout left at that point was pruned by a builder of another placement
+/// between the install and the lookup: the copy is made with memory of its
+/// own, late, as it is for an address the layout does not have.
+fn post_build(found: Existing) -> Option<(ID3D12Heap, u64)> {
+    match found {
+        Existing::Placed(found) => Some(found),
+        // Counted by `join` (`LATE` or `UNLIKE`).
+        Existing::LayoutExists => None,
+        Existing::NoLayout => {
+            COUNT[LATE].fetch_add(1, Relaxed);
+            None
+        }
+    }
+}
+
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
     }
     let placement = crate::regions::pool_placements();
-    let mut g = state();
-    let s = g.as_mut()?;
-    if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        // The layouts of placements before this one go, and of reservations
-        // the title freed: their heaps stay with what is still placed in
-        // them.
-        let live = crate::regions::pool_ranges();
-        let (kept, left): (Vec<Layout>, Vec<Layout>) =
-            std::mem::take(&mut s.layouts).into_iter().partition(|l| l.placement == placement && live.contains(&l.range));
-        s.layouts = kept;
+    // A layout is there: join it, `STATE` held only to read it.
+    match existing(address, desc, range, placement) {
+        Existing::Placed(found) => return Some(found),
+        Existing::LayoutExists => return None,
+        Existing::NoLayout => {}
+    }
+    // None is: build one, one builder at a time. `LAYOUT` is held across the
+    // build's host calls so two builders cannot make two heaps of one
+    // reservation; `STATE` is let go before any of them.
+    let (built, refused_now): (Result<(), Why>, bool) = {
+        let _layout = LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+        // Another builder may have finished while this one waited.
+        match existing(address, desc, range, placement) {
+            Existing::Placed(found) => return Some(found),
+            Existing::LayoutExists => return None,
+            Existing::NoLayout => {}
+        }
+        let (members, left, refused_now) = {
+            let mut g = state();
+            let Some(s) = g.as_mut() else { return None };
+            let live = crate::regions::pool_ranges();
+            // The layouts of placements before this one go, and of
+            // reservations the title freed: their heaps stay with what is
+            // still placed in them.
+            let (kept, gone): (Vec<Layout>, Vec<Layout>) = std::mem::take(&mut s.layouts)
+                .into_iter()
+                .partition(|l| l.placement == placement && live.contains(&l.range));
+            s.layouts = kept;
+            s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+            let refused = s.refused.contains(&(range.0, range.1, placement));
+            (if refused { BTreeMap::new() } else { s.members.clone() }, gone, refused)
+        }; // `STATE` let go: `left_behind` and the build make host calls.
+        // The layouts of the placements before this one are put at the lowest
+        // residency priority before the new pool's heap is made: the system
+        // then moves the old pool's pages off the card first (larpcity #3789,
+        // #4650). `LAYOUT` is held across the demotion, never `STATE`.
         left_behind(&left);
-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
-        if s.refused.contains(&(range.0, range.1, placement)) {
-            return None;
-        }
-        match lay_out(&s.members, range, placement) {
-            Ok(layout) => s.layouts.push(layout),
-            Err(Why::Busy) => {
-                COUNT[BUSY].fetch_add(1, Relaxed);
-                return None;
-            }
-            Err(Why::NoHeap) => {
-                COUNT[NO_HEAP].fetch_add(1, Relaxed);
+        let built = if refused_now {
+            Ok(())
+        } else {
+            lay_out(&members, range, placement).map(|layout| {
+                // Only builders install, and `LAYOUT` is held: no other layout
+                // of this reservation can have appeared.
+                if let Some(s) = state().as_mut() {
+                    s.layouts.push(layout);
+                }
+            })
+        };
+        // Recorded before `LAYOUT` is let go, so a builder waiting on it sees
+        // the latch at its re-check and does not make the same failing heap
+        // call again. `STATE` is held only for the push, no host call.
+        if matches!(built, Err(Why::NoHeap)) {
+            COUNT[NO_HEAP].fetch_add(1, Relaxed);
+            if let Some(s) = state().as_mut() {
                 s.refused.push((range.0, range.1, placement));
-                return None;
             }
         }
-    }
-    let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
-    let Some(place) = layout.places.get(&address) else {
-        COUNT[LATE].fetch_add(1, Relaxed);
-        return None;
+        (built, refused_now)
     };
-    if !same(&place.desc, desc) {
-        COUNT[UNLIKE].fetch_add(1, Relaxed);
+    if refused_now {
         return None;
     }
-    Some((layout.heaps[place.heap].clone(), place.offset))
+    match built {
+        // Not in the layout laid out just now (a member made after the copy
+        // of the members, or another placement's builder pruned it): memory
+        // of its own, counted by `post_build`.
+        Ok(()) => post_build(existing(address, desc, range, placement)),
+        Err(Why::Busy) => {
+            COUNT[BUSY].fetch_add(1, Relaxed);
+            None
+        }
+        // Counted and latched under `LAYOUT` above.
+        Err(Why::NoHeap) => None,
+    }
 }
 
 enum Why {
@@ -912,5 +1024,54 @@ mod overlap_tests {
         assert_eq!(allowed_overlap(0, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 0);
         // Full overlap caps at the smaller member's host size.
         assert_eq!(allowed_overlap(2 << 20, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 2 << 20);
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+
+    fn buffer(width: u64) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: width,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            ..Default::default()
+        }
+    }
+
+    /// The re-check a builder makes once it holds `LAYOUT` joins a layout
+    /// another builder installed instead of building a second heap for it.
+    #[test]
+    fn a_builder_that_finds_a_layout_joins_it() {
+        let desc = buffer(64);
+        let mut places = HashMap::new();
+        places.insert(0x1000, Place { heap: 0, offset: 0x2000, desc });
+        let s = State {
+            members: BTreeMap::new(),
+            layouts: vec![Layout { range: (0x1000, 0x8000), placement: 3, heaps: Vec::new(), places }],
+            refused: Vec::new(),
+        };
+        // The reservation is laid out: a builder must join it, not build.
+        assert!(matches!(join(&s, 0x1000, &desc, (0x1000, 0x8000), 3), Found::Placed(..)));
+        // An address the layout does not have is late: still no build.
+        assert!(matches!(join(&s, 0x2000, &desc, (0x1000, 0x8000), 3), Found::LayoutExists));
+        // A placement with no layout here is the one case a build is due.
+        assert!(matches!(join(&s, 0x1000, &desc, (0x1000, 0x8000), 4), Found::NoLayout));
+    }
+
+    /// A lookup after a build that finds no layout at all (a builder of
+    /// another placement pruned the one just installed) is late: the copy
+    /// gets memory of its own, counted, as for an address the layout does
+    /// not have. The builder's own `LayoutExists` was already counted by
+    /// `join`, so `post_build` must not count it again.
+    #[test]
+    fn a_post_build_lookup_with_no_layout_is_counted_late() {
+        let late = COUNT[LATE].load(Relaxed);
+        assert!(post_build(Existing::NoLayout).is_none());
+        assert!(COUNT[LATE].load(Relaxed) > late);
+        assert!(post_build(Existing::LayoutExists).is_none());
     }
 }
