@@ -3674,17 +3674,35 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        self.prepare_mode(list, indexed, mesh).0
+    }
+
+    /// [`State::prepare`], also returning the rect mode of the host pipeline
+    /// it resolved, so `draw` need not look it up again.
+    fn prepare_rect(&mut self, list: &HostList, indexed: bool) -> (bool, Option<crate::pipeline::host::RectMode>) {
+        self.prepare_mode(list, indexed, false)
+    }
+
+    /// The body of [`State::prepare_for`], also returning the resolved
+    /// pipeline's rect mode when one stands.
+    fn prepare_mode(
+        &mut self,
+        list: &HostList,
+        indexed: bool,
+        mesh: bool,
+    ) -> (bool, Option<crate::pipeline::host::RectMode>) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return (false, None);
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
+            return (false, None);
         };
+        let rects = p.rects;
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
-            return false;
+            return (false, Some(rects));
         }
-        self.prepare_with(list, p, indexed)
+        (self.prepare_with(list, p, indexed), Some(rects))
     }
 
     /// [`State::prepare_for`] when the caller has already resolved `p` and
@@ -7434,11 +7452,13 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        let ready = self.prepare(list, false);
+        let (ready, rects) = self.prepare_rect(list, false);
         // Zero-GS rectangle pipelines expand counts `3 -> 6` directly into a
         // triangle list without VB expansion; GS rectangle pipelines draw the
         // title's 3 vertices as they are; others fall back to CPU VB expansion.
-        let rect_mode = self.rect_mode();
+        // `prepare_rect` already resolved the pipeline (and its rect mode); the
+        // peek only covers a draw dropped before one stood.
+        let rect_mode = rects.unwrap_or_else(|| self.rect_mode());
         let cpu_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
         let expand_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
         let ran = ready && (!cpu_rects || self.rectangles(list, vertices, first));
