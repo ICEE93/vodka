@@ -4279,11 +4279,12 @@ pub(crate) fn take() -> Option<Drained> {
         });
         match taken {
             Ok(taken) => break taken?,
-            Err(unread) => {
-                for late in &unread {
-                    read_late(late, true);
-                }
-            }
+            // The unread lates are read and detiled before the queue is
+            // taken again: one here, a backlog on the wide pool, which this
+            // thread joins. Each read is its own job and keeps its own
+            // `Reading` exclusion, so none waits on another's lock; lates
+            // sharing a host are read in sequence (`drain_unread`).
+            Err(unread) => drain_unread(unread, |late| Arc::as_ptr(&late.hosted) as usize, |late| read_late(&late, true)),
         }
     };
     add(DRAINS, 1);
@@ -4295,7 +4296,12 @@ pub(crate) fn take() -> Option<Drained> {
         late.hosted.queued.fetch_sub(1, Relaxed);
         #[cfg(feature = "diagnostics")]
         waited(now.saturating_sub(p.frame), late.hosted.ready());
-        let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
+        let state = std::mem::replace(&mut *late.state(), Bytes::Dropped);
+        // The drain read every upload it took ([`drain_unread`]), so none
+        // leaves the queue unread (a racing release may have dropped its
+        // bytes instead).
+        debug_assert!(!matches!(state, Bytes::Waiting | Bytes::Reading), "a drain took an upload with its bytes unread");
+        let from = match state {
             Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
             _ => None,
         };
@@ -4309,6 +4315,129 @@ pub(crate) fn take() -> Option<Drained> {
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);
     Some(Drained { unbind, uploads, mirrors, remakes })
+}
+
+/// Reads the unread lates a drain found ([`take`]) before it records them:
+/// on the wide pool when a backlog waits (the submitting thread joins, it
+/// does not read them one by one), here when there is none or one, so a
+/// small or settled backlog pays no pool. Returns once every one has
+/// settled: none is left [`Bytes::Waiting`] or [`Bytes::Reading`] for the
+/// drain, and each [`Late`]'s own lock keeps the exclusion [`Bytes::Reading`]
+/// gives it (`read_late`).
+///
+/// `host` names the host texture a late reads ([`Arc::as_ptr`] of it). Lates
+/// that share one are read in sequence, here, in hand-over order: two reads
+/// of one host at once can leave the older read's shape or level noted last
+/// ([`Hosted::present`], the registry's hash and serial). A backlog of
+/// distinct hosts still spreads on the pool; a shared late is never
+/// deduplicated or skipped.
+fn drain_unread<T: Send + 'static>(
+    lates: Vec<T>,
+    host: impl Fn(&T) -> usize,
+    read: impl Fn(T) + Send + Sync + 'static,
+) {
+    if lates.len() < 2 {
+        for late in lates {
+            read(late);
+        }
+        return;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(lates.len());
+    if lates.iter().any(|late| !seen.insert(host(late))) {
+        for late in lates {
+            read(late);
+        }
+        return;
+    }
+    crate::shadow::wide_for_each(lates, read);
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::drain_unread;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// A stand-in for a queued [`Late`], whose host texture needs a device:
+    /// the reads it has had and whether they settled.
+    #[derive(Default)]
+    struct Fake {
+        id: usize,
+        reads: AtomicUsize,
+        settled: AtomicUsize,
+    }
+
+    /// A backlog of unread lates is read on the pool and joined: every one
+    /// is read exactly once (none missed, none twice) and settled before the
+    /// drain goes on to record the uploads, in the queue order handed over.
+    #[test]
+    fn a_backlog_is_read_once_each_before_the_drain_returns() {
+        const LATES: usize = 64;
+        let lates: Vec<Arc<Fake>> = (0..LATES).map(|id| Arc::new(Fake { id, ..Default::default() })).collect();
+        let log = Arc::new(Mutex::new(Vec::with_capacity(LATES)));
+        let handed = log.clone();
+        drain_unread(lates.clone(), |late: &Arc<Fake>| Arc::as_ptr(late) as usize, move |late: Arc<Fake>| {
+            late.reads.fetch_add(1, Ordering::AcqRel);
+            handed.lock().unwrap_or_else(|e| e.into_inner()).push(late.id);
+            late.settled.store(1, Ordering::Release);
+        });
+        for late in &lates {
+            assert_eq!(late.reads.load(Ordering::Acquire), 1, "late {} unread or read twice", late.id);
+            assert_eq!(late.settled.load(Ordering::Acquire), 1, "late {} not settled at the drain", late.id);
+        }
+        // The hand-over drops, duplicates and substitutes nothing: a
+        // permutation of the queue's order (the reads themselves overlap, so
+        // that order is the queue's, not the pool's).
+        let mut ids = log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..LATES).collect::<Vec<_>>());
+    }
+
+    /// One late is read here, as before: a small backlog pays no pool.
+    #[test]
+    fn one_late_is_read_on_the_calling_thread() {
+        let here = std::thread::current().id();
+        let late = Arc::new(Fake::default());
+        let ran = Arc::new(Mutex::new(None));
+        let at = ran.clone();
+        drain_unread(vec![late.clone()], |late: &Arc<Fake>| Arc::as_ptr(late) as usize, move |late: Arc<Fake>| {
+            late.reads.fetch_add(1, Ordering::AcqRel);
+            *at.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
+        });
+        assert_eq!(late.reads.load(Ordering::Acquire), 1);
+        assert_eq!(*ran.lock().unwrap_or_else(|e| e.into_inner()), Some(here), "a single late paid the pool");
+    }
+
+    #[test]
+    fn an_empty_drain_reads_nothing() {
+        drain_unread(Vec::<Arc<Fake>>::new(), |_: &Arc<Fake>| 0, |_: Arc<Fake>| unreachable!("nothing waits"));
+    }
+
+    /// Two lates for one host are read in sequence, here: two concurrent
+    /// reads of one host can leave the older read's shape or level noted last
+    /// (`Hosted::present`, the registry's hash and serial).
+    #[test]
+    fn lates_sharing_a_host_are_read_in_sequence() {
+        let here = std::thread::current().id();
+        let shared = Arc::new(Fake::default());
+        let lates = vec![shared.clone(), shared.clone()];
+        let log = Arc::new(Mutex::new(Vec::with_capacity(2)));
+        let handed = log.clone();
+        drain_unread(lates, |late: &Arc<Fake>| Arc::as_ptr(late) as usize, move |late: Arc<Fake>| {
+            let read = late.reads.fetch_add(1, Ordering::AcqRel);
+            handed.lock().unwrap_or_else(|e| e.into_inner()).push((read, std::thread::current().id()));
+            late.settled.store(1, Ordering::Release);
+        });
+        // Neither read skipped nor made twice, and both settled at the drain.
+        assert_eq!(shared.reads.load(Ordering::Acquire), 2, "a shared host's read was skipped or made twice");
+        assert_eq!(shared.settled.load(Ordering::Acquire), 1, "a shared host's read did not settle");
+        let log = log.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(log.len(), 2);
+        // The reads ran one after the other on the calling thread, in the
+        // order handed over: the older read cannot note its shape last.
+        assert_eq!(log.iter().map(|&(read, _)| read).collect::<Vec<_>>(), vec![0, 1], "a shared host was read concurrently");
+        assert!(log.iter().all(|&(_, at)| at == here), "a shared host was read on the pool");
+    }
 }
 
 /// The host state of the registry's textures after a drain.
