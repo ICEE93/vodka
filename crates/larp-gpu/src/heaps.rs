@@ -198,8 +198,9 @@ fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<(ID3D12Heap,
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let code = made.as_ref().err().map_or(HRESULT(0), |e| e.code());
     let Some(heap) = made.ok().and(heap) else {
-        refuse(&mut pools()[kind as usize], kind, latch);
+        refuse(&mut pools()[kind as usize], kind, latch, code);
         return None;
     };
     crate::made::at("heap of placed buffers", size);
@@ -208,14 +209,34 @@ fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<(ID3D12Heap,
     Some((heap, size))
 }
 
+/// Said once per kind: a heap refused for want of memory for now; the next
+/// miss tries again ([`refuse`]).
+static OUT_OF_MEMORY_SAID: [std::sync::Once; 4] = [const { std::sync::Once::new() }; 4];
+
+/// Whether a refused heap commits its kind from then on: a refusal that is not
+/// the memory being out for now does; the next try will not fare better. Out
+/// of memory it may come back, so the kind stays open and a later miss asks
+/// again ([`refuse`]).
+fn latches(code: HRESULT) -> bool {
+    code != windows::Win32::Foundation::E_OUTOFMEMORY
+}
+
 /// A heap of `kind` the host refused to make: with `latch`, the kind is committed from then on
-/// (said once); without, said once and nothing else.
-fn refuse(pool: &mut Pool, kind: Kind, latch: bool) {
-    if latch {
+/// (said once), unless the refusal is the memory being out for now; without, said once and nothing
+/// else.
+fn refuse(pool: &mut Pool, kind: Kind, latch: bool, code: HRESULT) {
+    if latch && latches(code) {
         if !pool.refused {
             pool.refused = true;
             tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
         }
+    } else if latch {
+        OUT_OF_MEMORY_SAID[kind as usize].call_once(|| {
+            tracing::warn!(
+                kind = kind as usize,
+                "a heap for placed buffers could not be made: out of memory for now, the next is tried when needed"
+            )
+        });
     } else {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -725,10 +746,25 @@ mod tests {
     /// A heap made ahead that fails does not stop placed buffers of its kind; a take's does.
     #[test]
     fn only_a_latching_refusal_commits_the_kind() {
+        use windows::Win32::Foundation::E_FAIL;
         let mut pool = Pool::default();
-        refuse(&mut pool, Kind::Upload, false);
+        refuse(&mut pool, Kind::Upload, false, E_FAIL);
         assert!(!pool.refused);
-        refuse(&mut pool, Kind::Upload, true);
+        refuse(&mut pool, Kind::Upload, true, E_FAIL);
+        assert!(pool.refused);
+    }
+
+    /// Out of memory may pass, so it does not commit the kind: the next miss tries again. Any other
+    /// refusal does.
+    #[test]
+    fn only_a_refusal_that_is_not_out_of_memory_commits_the_kind() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        assert!(!latches(E_OUTOFMEMORY));
+        assert!(latches(E_INVALIDARG));
+        let mut pool = Pool::default();
+        refuse(&mut pool, Kind::Card, true, E_OUTOFMEMORY);
+        assert!(!pool.refused);
+        refuse(&mut pool, Kind::Card, true, E_INVALIDARG);
         assert!(pool.refused);
     }
 

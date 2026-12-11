@@ -312,6 +312,13 @@ static GOVERN: Mutex<Govern> = Mutex::new(Govern {
     said_none_left: false,
 });
 
+/// One level given back from `shed`: the count after, or `None` where none is
+/// left to give back; another thread's [`ask_shed`] may have taken the last
+/// one already.
+fn shed_back(shed: &AtomicU64) -> Option<u64> {
+    shed.fetch_update(Relaxed, Relaxed, |s| s.checked_sub(1)).ok().map(|s| s - 1)
+}
+
 /// Whether the card's memory is past what it holds: the use is over the
 /// budget, or it is at the target and the system has moved `spilled` bytes
 /// of it to the PC's memory. The second is the state a run stays in: what
@@ -404,8 +411,10 @@ pub(crate) fn govern(groups: Option<[[u64; 4]; 2]>) {
     }
     let since = *g.under_since.get_or_insert(now);
     if now.duration_since(since) >= UNDER_FOR {
-        let shed = SHED.load(Relaxed) - 1;
-        SHED.store(shed, Relaxed);
+        let Some(shed) = shed_back(&SHED) else {
+            g.under_since = None;
+            return;
+        };
         (g.restored, g.under_since) = (Some(now), None);
         tracing::info!(
             "card memory: {} MB to spare under the target for {} s: streamed textures back to {} levels below the \
@@ -792,5 +801,16 @@ mod tests {
         assert_eq!(f.reserve(), RESERVE_TIGHT);
         let big = Figures { budget: 16 * GIB, system: 16 * GIB, used: 0 };
         assert_eq!(big.target(), 16 * GIB - 16 * GIB / 16);
+    }
+
+    /// A level is given back only where one is left: the player turning the
+    /// layer's shedding off meanwhile leaves none to take.
+    #[test]
+    fn giving_a_level_back_stops_at_none() {
+        let shed = AtomicU64::new(1);
+        assert_eq!(shed_back(&shed), Some(0));
+        assert_eq!(shed.load(Relaxed), 0);
+        assert_eq!(shed_back(&shed), None);
+        assert_eq!(shed.load(Relaxed), 0);
     }
 }
