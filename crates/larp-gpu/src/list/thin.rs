@@ -2282,18 +2282,34 @@ mod upload_tests {
         };
 
         let drops = AtomicU32::new(0);
-        let objs: Vec<This> = (0..4)
-            .map(|_| {
-                let p = Box::into_raw(Box::new(CounterObj {
-                    object: Object::new(&COUNTER_TABLE),
-                    drops: &drops,
-                }))
-                .cast_const()
-                .cast::<Object>();
-                object::add_ref(p);
-                p
-            })
-            .collect();
+        // The 32-entry cache is direct-mapped on a hash of the object address,
+        // so four arbitrary allocations can share a slot and legitimately
+        // grow `refs` (this made the test flaky under the parallel harness).
+        // Pick four objects whose addresses hash to distinct slots, releasing
+        // the collided candidates, so the bound below is deterministic.
+        let slot_of = |p: This| {
+            (((p as usize >> 4) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize
+        };
+        let mut objs: Vec<This> = Vec::with_capacity(4);
+        let mut tries = 0u32;
+        while objs.len() < 4 {
+            tries += 1;
+            assert!(tries < 4096, "no four objects in distinct retain-cache slots");
+            let p = Box::into_raw(Box::new(CounterObj {
+                object: Object::new(&COUNTER_TABLE),
+                drops: &drops,
+            }))
+            .cast_const()
+            .cast::<Object>();
+            object::add_ref(p);
+            if objs.iter().any(|&kept| slot_of(kept) == slot_of(p)) {
+                counter_release(p);
+            } else {
+                objs.push(p);
+            }
+        }
+        // Drops of the collided candidates are not what this test checks.
+        let baseline = drops.load(Ordering::SeqCst);
 
         let mut list = closed_list();
         list.thin.begin(0, std::ptr::null());
@@ -2316,9 +2332,17 @@ mod upload_tests {
         for &obj in &objs {
             counter_release(obj);
         }
-        assert_eq!(drops.load(Ordering::SeqCst), 0, "all objects must remain pinned");
+        assert_eq!(
+            drops.load(Ordering::SeqCst) - baseline,
+            0,
+            "all objects must remain pinned"
+        );
         list.thin.leave();
-        assert_eq!(drops.load(Ordering::SeqCst), 4, "leave must release every pinned object");
+        assert_eq!(
+            drops.load(Ordering::SeqCst) - baseline,
+            4,
+            "leave must release every pinned object"
+        );
         assert!(list.thin.refs.is_empty());
         assert_eq!(list.thin.refs.capacity(), cap_before, "leave preserves refs capacity");
     }
