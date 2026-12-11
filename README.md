@@ -169,6 +169,18 @@ The script builds `vodka.exe` with `-C target-cpu=x86-64-v3`, compiles the repla
 
 For a launcher build, install Node.js, pnpm, and WebView2. In `launcher\`, run `pnpm install` and `pnpm tauri build`. The packager bundles the launcher as `vodka-launcher.exe` when available.
 
+## Profiling with Tracy
+
+A profiling edition is built with the `tracy` feature and profile:
+
+```powershell
+.\scripts\build-tracy.ps1
+```
+
+It writes `target\tracy-edition\vodka-tracy.exe` (and a short README). Put it beside `vodka.exe` in an extracted VODKA folder so the D3D12, DLSS/Streamline, FSR, XeSS and SDL3 DLLs resolve, then open the **Tracy 0.14.1** profiler (the client protocol is pinned to that version) and start it. The client listens on `127.0.0.1:8086` (`TRACY_PORT` changes it) and gathers nothing until a profiler connects.
+
+Useful switches: `LARP_TRACY_WAIT=10` waits at startup for the profiler; `LARP_TRACY_FINE=1` records the hottest per-draw and per-list-call zones (find spikes with it, measure fps without it). The recording has a frame mark at each present, plots for frame time, draws, submissions and copies, and zones for shader translation, pipeline creation, recording, mips, texture events, dstorage and the overlay. Measure with the normal release; use this edition to find where the time goes.
+
 ## License and credits
 
 VODKA is licensed under **GPL-3.0-or-later**. Third-party source retains its upstream notices. Publish each binary release alongside equivalent access to the complete corresponding source for that exact build at no additional charge, including its build scripts, shader sources, and launcher sources when applicable. See [LICENSE](LICENSE) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
