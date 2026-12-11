@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 26] = [
+const RUNTIME_ONLY: [&str; 47] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -79,9 +79,62 @@ const RUNTIME_ONLY: [&str; 26] = [
     "LARP_VSYNC",
     "LARP_TEARING",
     "LARP_MOUSE_RAW_THREAD",
+    // Worker counts, queue choice, streaming and presentation: none of them
+    // reaches a pipeline's description.
+    "LARP_PIPELINE_WORKERS",
+    "LARP_SUBRENDER_WORKERS",
+    "LARP_ASYNC_COMPUTE",
+    "LARP_MIP_BIAS",
+    "LARP_SL_BUFFERS",
+    "LARP_NO_TEARING",
+    "LARP_DSTORAGE_CACHE_GB",
+    "LARP_LAZY_PIPELINES",
+    // The layer's own HUD, input maps, licensing and frame generation.
+    "LARP_PERF_OVERLAY",
+    "LARP_OVERLAY_THEME",
+    "LARP_MNK_BINDINGS",
+    "LARP_OWNED",
+    "LARP_SLFG_NO_CAMERA",
+    "LARP_XESS_FG",
+    "LARP_DLSS_PRESET",
+    "LARP_DLSS_INT8",
+    "LARP_DS_HAPTICS",
+    "LARP_DS_LIGHTBAR",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_TRIGGERS",
+    // Acceleration-structure build flags: not a pipeline description.
+    "LARP_RT_FAST_TRACE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+
+/// Neither do these folders and files, which say where the layer keeps or
+/// finds things outside the title's pipelines: its data, the blobs' folder
+/// (which is in the identity as the folder itself), captures, the input
+/// script, controls, and the upscaler, frame generation and pad libraries.
+/// Moving one, or only quoting it differently, changed the hash and kept no
+/// manifest before (the paths themselves are still read by their own code,
+/// with its own rules). Not `LARP_SHADER_REPLACE`, whose replacements a
+/// description is made from, nor `LARP_GAME_DIR`, the title itself.
+const PLACES: [&str; 14] = [
+    "LARP_DATA_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_CAPTURE",
+    "LARP_INPUT_SCRIPT",
+    "LARP_CONTROLS_INI",
+    "LARP_DLSS_PATH",
+    "LARP_DLSS_INT8_DIR",
+    "LARP_FSR_PATH",
+    "LARP_DITTOSR_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_SDL_PATH",
+    "LARP_MFG_UNLOCKER",
+    "LARP_MFG_UNLOCKER_DLL",
+    "LARP_XESS_PATH",
+];
+
+/// [`load`]'s word for a manifest of another identity.
+const STALE: &str = "another build's, replaced at the next save";
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,7 +244,7 @@ pub(crate) fn load() {
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+            None => (Entries::new(), STALE),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
         Err(e) => {
@@ -211,6 +264,15 @@ pub(crate) fn load() {
             ?mode,
             ms,
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
+        );
+    } else if found == STALE {
+        // Every pipeline is then described again (a minute or more): say
+        // so where a release build's log shows it.
+        tracing::info!(
+            ?mode,
+            ms,
+            "pipeline warm manifest: made under another build, driver or another setting a pipeline depends on; \
+             not used, written anew"
         );
     } else {
         tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
@@ -558,6 +620,7 @@ fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
+        && !PLACES.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
@@ -631,10 +694,27 @@ mod tests {
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
             "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_VSYNC", "LARP_TEARING", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+            "LARP_PIPELINE_WORKERS", "LARP_SUBRENDER_WORKERS", "LARP_ASYNC_COMPUTE", "LARP_RT_FAST_TRACE",
+            "LARP_OVERLAY_THEME", "LARP_CACHE_DIR", "LARP_XESS_PATH", "LARP_MFG_UNLOCKER",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+    }
+
+    #[test]
+    fn places_never_name_a_description_input() {
+        let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
+        for input in inputs {
+            assert!(!PLACES.contains(&input), "{input} is a description input and a place");
+        }
+        for place in PLACES {
+            assert!(!affects_blobs(OsStr::new(place)), "{place}");
+        }
+        // The title's own folder is not a place: moving the title changes
+        // nothing a blob's name follows from, but its bytes do, and the
+        // identity has them.
+        assert!(affects_blobs(OsStr::new("LARP_GAME_DIR")));
     }
 
     #[test]
