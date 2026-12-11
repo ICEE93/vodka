@@ -130,7 +130,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
-    if path.is_null() {
+    if path.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
@@ -1168,6 +1168,16 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     hr
 }
 
+/// A zeroed buffer of `size` bytes, or `E_OUTOFMEMORY` instead of aborting
+/// the process. The title's sizes are guest `u32`s (up to 4 GiB), so a
+/// `vec![0; size]` here would abort on host allocation failure.
+fn zeroed(size: usize) -> Result<Vec<u8>, HRESULT> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(size).map_err(|_| E_OUTOFMEMORY)?;
+    data.resize(size, 0);
+    Ok(data)
+}
+
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
@@ -1214,7 +1224,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                let mut data = vec![0; size];
+                let mut data = zeroed(size)?;
                 read_into(request, &mut data)?;
                 out.copy_from_slice(&data);
                 Ok(size)
@@ -1231,7 +1241,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
-            let mut decoded = vec![0; size];
+            let mut decoded = zeroed(size)?;
             let n = unpacked_source(request, bc)
                 .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
                 .ok();
@@ -1287,7 +1297,7 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = zeroed(request.intermediate_size as usize)?;
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
         return Ok(Cow::Owned(packed));
@@ -1436,7 +1446,7 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = zeroed(size)?;
     read_into(request, &mut bytes)?;
     Ok(Cow::Owned(bytes))
 }
@@ -1563,6 +1573,15 @@ mod queue_tests {
         for (i, f) in spares.iter().enumerate() {
             assert!(!spares[..i].contains(f), "spare slot {} repeats", 12 + i);
         }
+    }
+
+    #[test]
+    fn huge_allocation_reports_out_of_memory_instead_of_aborting() {
+        // Capacity overflow, so this cannot actually exhaust the machine.
+        assert_eq!(zeroed(usize::MAX), Err(E_OUTOFMEMORY));
+        let data = zeroed(4096).expect("a small buffer");
+        assert_eq!(data.len(), 4096);
+        assert!(data.iter().all(|&b| b == 0));
     }
 
     #[test]
