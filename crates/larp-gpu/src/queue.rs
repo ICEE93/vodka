@@ -405,14 +405,26 @@ fn release_held_flagged(all: bool, by: Releaser) {
 
 /// One pass over the waiting queues, [`RELEASING`] held by the caller.
 fn drain_held(all: bool) {
+    // The waiting queues, copied out of `WAITING` for each pass: reused across
+    // passes so a present does not allocate for it. Taken from the cell so no
+    // borrow is held while the pass runs (a panic loses the buffer only).
+    thread_local! {
+        static QUEUES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut queues = QUEUES.with(|queues| std::mem::take(&mut *queues.borrow_mut()));
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        {
+            // The list is looked at with its lock held, and only copied here.
+            let waiting = lock(&WAITING);
+            queues.clear();
+            queues.extend_from_slice(&waiting);
+        }
         let mut moved = false;
-        for q in queues {
+        for &q in &queues {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
@@ -543,6 +555,7 @@ fn drain_held(all: bool) {
             break;
         }
     }
+    QUEUES.with(|q| *q.borrow_mut() = queues);
     stands_at_value(at_value);
 }
 
@@ -1092,21 +1105,26 @@ extern "system" fn present(
             if crate::capture::listed(frame) {
                 tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
             }
-            // The remaining planes, laid over the base plane in order.
-            let over: Vec<_> = all
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| i != base)
+            // The remaining planes, laid over the base plane in order. The
+            // list is reused each frame so a present does not allocate for it.
+            thread_local! {
+                static OVER: std::cell::RefCell<Vec<std::sync::Arc<crate::resource::HostTexture>>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let mut over = OVER.with(|over| std::mem::take(&mut *over.borrow_mut()));
+            over.clear();
+            over.extend(all.iter().enumerate().filter(|&(i, _)| i != base).filter_map(
                 // SAFETY: each plane lists `count` resources.
-                .filter_map(|(_, plane)| unsafe {
+                |(_, plane)| unsafe {
                     (plane.count > 0 && !plane.resources.is_null())
                         .then(|| crate::resource::host_copy(*plane.resources))
                         .flatten()
-                })
-                .collect();
+                },
+            ));
             let reflex = crate::reflex::present_begin();
             let shown = host.present(&texture, &over, frame);
             crate::reflex::present_end(reflex);
+            OVER.with(|kept| *kept.borrow_mut() = over);
             #[cfg(feature = "diagnostics")]
             blinks(frame, resource, shown);
             #[cfg(not(feature = "diagnostics"))]
