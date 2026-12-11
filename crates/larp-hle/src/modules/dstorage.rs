@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -379,6 +379,9 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+    /// Workers that started; zero when every spawn failed, so
+    /// [`scheduler`] reports none instead of queueing work no worker runs.
+    workers_started: AtomicUsize,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -522,6 +525,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                workers_started: AtomicUsize::new(0),
             })
         })
         .as_ref()?;
@@ -543,11 +547,18 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
+        scheduler.workers_started.store(started, Ordering::Release);
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
-    Some(scheduler)
+    available(scheduler)
+}
+
+/// The scheduler itself once a worker runs; none when none started, so
+/// requests fail instead of waiting on `finished` for a worker that never ran.
+fn available(scheduler: &'static Scheduler) -> Option<&'static Scheduler> {
+    (scheduler.workers_started.load(Ordering::Acquire) > 0).then_some(scheduler)
 }
 
 impl Scheduler {
@@ -1553,6 +1564,24 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(None, 12), 8);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+    }
+
+    #[test]
+    fn scheduler_is_none_when_no_worker_started() {
+        // Pure construction: the started count is a field, so no spawn
+        // failure needs staging; `available` is the decision `scheduler` makes.
+        let with_workers = |started| {
+            Box::leak(Box::new(Scheduler {
+                lanes: Mutex::new(test_lanes(32 << 20)),
+                work: Condvar::new(),
+                finished: Condvar::new(),
+                workers_started: AtomicUsize::new(started),
+            }))
+        };
+        let none: &'static Scheduler = with_workers(0);
+        assert!(available(none).is_none());
+        let some: &'static Scheduler = with_workers(1);
+        assert!(std::ptr::eq(available(some).unwrap(), some));
     }
 
     fn test_lanes(staging: u64) -> Lanes {
