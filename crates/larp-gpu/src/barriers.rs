@@ -455,8 +455,13 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     if barriers.is_empty() {
         return;
     }
+    // SAFETY: `list` is an open host command list handed in by the caller;
+    // `GetType` is a read-only query of it. No host list is here to read the
+    // type from, so this one call stands in for it.
+    let compute = unsafe { list.GetType() }
+        == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
     match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
+        Ok(list7) => record(&list7, compute, &[], barriers),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
 }
@@ -1150,7 +1155,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     crate::passes::by(wait.site());
     list.note_gpu_barrier_work();
     list.bump_indirect_epoch();
-    record(&list.list7, &[wait.global()], &[]);
+    record(&list.list7, list.compute, &[wait.global()], &[]);
 }
 
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
@@ -1270,11 +1275,16 @@ fn sanitize_compute_texture(b: &Texture) -> Texture {
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
-/// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
-    let on_compute = crate::queues::async_compute()
-        && unsafe { list7.GetType() }
-            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+/// barriers `textures` (not both empty), a group of each kind there is, on
+/// `list7`: `compute` is whether the list is a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` one ([`HostList::compute`]).
+fn record(
+    list7: &ID3D12GraphicsCommandList7,
+    compute: bool,
+    globals: &[Global],
+    textures: &[Texture],
+) {
+    let on_compute = crate::queues::async_compute() && compute;
     if on_compute {
         let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
         let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
@@ -1344,8 +1354,8 @@ impl Batch {
         self.textures.is_empty() && self.globals == [FULL]
     }
 
-    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList7) {
-        record(list, &self.globals, &self.textures);
+    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList7, compute: bool) {
+        record(list, compute, &self.globals, &self.textures);
     }
 }
 
@@ -1403,7 +1413,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.note_gpu_barrier_work();
             }
             list.bump_indirect_epoch();
-            record(&list.list7, &read.kept, &read.textures);
+            record(&list.list7, list.compute, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1448,14 +1458,15 @@ pub(crate) fn sync_wait(list: &HostList) {
     crate::passes::by(stats::SITE_SYNC);
     list.note_barriers(&[FULL], &[]);
     list.bump_indirect_epoch();
-    record(&list.list7, &[FULL], &[]);
+    record(&list.list7, list.compute, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
 
-/// The title's wait for earlier work as [`sync_wait`] records it.
-pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList7) {
-    record(list, &[FULL], &[]);
+/// The title's wait for earlier work as [`sync_wait`] records it, on
+/// `list` (whether it is a compute list: [`HostList::compute`]).
+pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList7, compute: bool) {
+    record(list, compute, &[FULL], &[]);
 }
 
 /// What `crate::barriers` keeps of a host list's draws and barrier calls

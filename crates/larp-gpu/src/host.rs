@@ -7175,7 +7175,7 @@ impl Host {
             };
             // One mark for the entire appended sequence.
             crate::cardzones::own(title, name);
-            Self::record_prelude(&title.list, prelude, Some(&title.list7));
+            Self::record_prelude(&title.list, prelude, Some(&title.list7), title.compute);
             return false;
         }
         self.open_prelude(queue, prelude).close(number, lists);
@@ -7187,7 +7187,7 @@ impl Host {
         let Some(small) = self.small_list_for(compute) else {
             fail(format_args!("no host list for the submission prelude"));
         };
-        Self::record_prelude(&small.1, prelude, None);
+        Self::record_prelude(&small.1, prelude, None, compute);
         SubmissionTail::Prelude(compute, small)
     }
 
@@ -7195,7 +7195,18 @@ impl Host {
         list: &ID3D12GraphicsCommandList,
         prelude: &mut Vec<PreludeWork<CardFill>>,
         title: Option<&ID3D12GraphicsCommandList7>,
+        compute: bool,
     ) {
+        // `compute` is trusted by the barrier sanitizing below: a caller that
+        // passes the wrong kind would record illegal states on a compute list.
+        debug_assert_eq!(
+            compute,
+            // SAFETY: `list` is the list the prelude records into; `GetType` is
+            // a read-only query of it, compiled out of release builds.
+            unsafe { list.GetType() }
+                == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            "the prelude's compute flag disagrees with the list's type"
+        );
         let standalone = (title.is_none() && prelude.iter().any(|work| !matches!(work, PreludeWork::Fills(_))))
             .then(|| list.cast().unwrap_or_else(|e| fail(format_args!("no host barrier interface ({e})"))));
         let list7 = title.or(standalone.as_ref());
@@ -7209,11 +7220,14 @@ impl Host {
                 crate::cardzones::layer(list, false, name);
             }
             match work {
-                PreludeWork::Sync => crate::barriers::sync_on(list7.expect("barrier interface for a repeated wait")),
+                PreludeWork::Sync => {
+                    let list7 = list7.expect("barrier interface for a repeated wait");
+                    crate::barriers::sync_on(list7, compute)
+                }
                 PreludeWork::TitleBarriers(batches) => {
                     let list7 = list7.expect("barrier interface for title barriers");
                     for batch in batches {
-                        batch.record(list7);
+                        batch.record(list7, compute);
                     }
                 }
                 PreludeWork::Fills(fills) => {
@@ -7228,9 +7242,7 @@ impl Host {
                         // Issue #206: `D3D12_RESOURCE_STATE_GENERIC_READ` includes
                         // `INDEX_BUFFER` and `PIXEL_SHADER_RESOURCE`, which are illegal on
                         // `D3D12_COMMAND_LIST_TYPE_COMPUTE` lists (`DXGI_ERROR_INVALID_CALL`).
-                        let read_state = if list.GetType()
-                            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE
-                        {
+                        let read_state = if compute {
                             D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
                                 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
                                 | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
@@ -11458,6 +11470,16 @@ impl HostList {
     /// the side's last recording gives its allocator back first. Only once
     /// the side's last submission has finished.
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+        // The allocator kind and the list's own type agree: the layer opened it
+        // on `allocator_kind(self.compute)` and only resets it.
+        debug_assert_eq!(
+            self.compute,
+            // SAFETY: `list` is one of this host list's own open lists; `GetType`
+            // is a read-only query of it, compiled out of release builds.
+            unsafe { list.GetType() }
+                == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            "a host list's type disagrees with its allocator's kind"
+        );
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
         let kind = if self.compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
