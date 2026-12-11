@@ -99,7 +99,8 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
 /// Maps the DLLs the title ships in `title_dir` that `main` imports,
 /// directly or through each other, in initialisation order (dependencies
 /// first). Only DLL names `wanted` accepts are considered, so DLLs the host
-/// or our runtime provide stay with them. Imports are not bound.
+/// or our runtime provide stay with them; only files that resolve inside
+/// `title_dir` are mapped. Imports are not bound.
 pub fn load_title_dlls(
     main: &ImageInfo,
     title_dir: &Path,
@@ -107,15 +108,15 @@ pub fn load_title_dlls(
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
-    map_imports(main, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
+    let dirs = TitleDirs::new(title_dir, cache_dir)?;
+    map_imports(main, &dirs, wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
 }
 
 /// Maps the DLL `name` from `title_dir` like [`load_title_dlls`] does, with
 /// the title DLLs it imports (dependencies first, `name` last); empty if
-/// `wanted` refuses it or the folder has no such file. For DLLs a title
-/// loads itself; `wanted` must refuse those already mapped.
+/// `wanted` refuses it or no such file resolves inside `title_dir`. For DLLs
+/// a title loads itself; `wanted` must refuse those already mapped.
 pub fn load_title_dll(
     name: &str,
     title_dir: &Path,
@@ -123,14 +124,31 @@ pub fn load_title_dll(
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
-    map_dll(name, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
+    let dirs = TitleDirs::new(title_dir, cache_dir)?;
+    map_dll(name, &dirs, wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
+}
+
+/// Where a title DLL is read from and where its prepared copy is written.
+struct TitleDirs<'a> {
+    /// The title folder as the file system sees it; None if it does not
+    /// exist, so that no DLL can resolve inside it.
+    title: Option<PathBuf>,
+    cache: &'a Path,
+}
+
+impl<'a> TitleDirs<'a> {
+    fn new(title_dir: &Path, cache_dir: &'a Path) -> Result<Self> {
+        Ok(Self {
+            title: canonical_title_dir(title_dir)?,
+            cache: cache_dir,
+        })
+    }
 }
 
 fn map_imports(
     info: &ImageInfo,
-    dirs: (&Path, &Path),
+    dirs: &TitleDirs<'_>,
     wanted: &dyn Fn(&str) -> bool,
     seen: &mut HashSet<String>,
     loaded: &mut Vec<(String, LoadedImage)>,
@@ -143,22 +161,69 @@ fn map_imports(
 
 fn map_dll(
     name: &str,
-    dirs: (&Path, &Path),
+    dirs: &TitleDirs<'_>,
     wanted: &dyn Fn(&str) -> bool,
     seen: &mut HashSet<String>,
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
     let name = name.to_ascii_lowercase();
-    let path = dirs.0.join(&name);
-    if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
+    if !seen.insert(name.clone()) || !wanted(&name) {
         return Ok(());
     }
-    let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let Some(path) = title_dll_file(dirs.title.as_deref(), &name) else {
+        return Ok(());
+    };
+    let original = match std::fs::read(&path) {
+        Ok(original) => original,
+        // The file went away between resolving it and reading it.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
     let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
-    let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
+    let image =
+        load(&prepared, dirs.cache).with_context(|| format!("loading {}", path.display()))?;
     map_imports(&image.info, dirs, wanted, seen, loaded)?;
     loaded.push((name, image));
     Ok(())
+}
+
+/// The title folder as the file system sees it, or None if it does not
+/// exist. Comparing a DLL against a canonical folder defeats `..` on the way
+/// in and links on the way out.
+fn canonical_title_dir(title_dir: &Path) -> Result<Option<PathBuf>> {
+    match std::fs::canonicalize(title_dir) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("resolving {}", title_dir.display())),
+    }
+}
+
+/// The file `name` in `title_dir`, or None if `name` is not a bare file name
+/// or does not resolve to a file directly inside `title_dir`.
+fn title_dll_file(title_dir: Option<&Path>, name: &str) -> Option<PathBuf> {
+    let title_dir = title_dir?;
+    normalize_title_dll_name(name)?;
+    let file = std::fs::canonicalize(title_dir.join(name)).ok()?;
+    // A link under a bare name can still leave the folder.
+    (file.parent() == Some(title_dir) && file.is_file()).then_some(file)
+}
+
+/// `name` if it is a bare file name, else None. An import is only a name, so
+/// a separator, a drive or UNC prefix, or a relative component means it does
+/// not belong to the title folder.
+fn normalize_title_dll_name(name: &str) -> Option<&str> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        // Windows ignores these at the end of a name, so they can hide one.
+        || name.ends_with([' ', '.'])
+    {
+        return None;
+    }
+    (Path::new(name).components().count() == 1).then_some(name)
 }
 
 /// Resolves through `inner`, then through the exports of the title's DLLs.
@@ -548,4 +613,92 @@ unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), Slo
     let mut ignored = 0;
     unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh folder under the system temporary directory.
+    fn scratch(tag: &str) -> PathBuf {
+        let unique = format!(
+            "larp-loader-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock before the epoch")
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("creating scratch folder");
+        dir
+    }
+
+    #[test]
+    fn title_dll_names_are_bare_file_names() {
+        for good in ["game.dll", "Game.DLL", "x.dll"] {
+            assert_eq!(normalize_title_dll_name(good), Some(good), "{good}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "..\\evil.dll",
+            "../evil.dll",
+            "sub\\evil.dll",
+            "sub/evil.dll",
+            "/abs.dll",
+            "C:\\Windows\\evil.dll",
+            "C:evil.dll",
+            "\\\\server\\share\\evil.dll",
+            "game.dll.",
+            "game.dll ",
+        ] {
+            assert_eq!(normalize_title_dll_name(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn title_dll_file_stays_in_the_title_folder() {
+        let dir = scratch("title-dll");
+        let outside = scratch("title-dll-outside");
+        std::fs::write(dir.join("Game.DLL"), b"MZ").expect("writing inside file");
+        std::fs::write(outside.join("evil.dll"), b"MZ").expect("writing outside file");
+        std::fs::create_dir(dir.join("sub")).expect("creating subfolder");
+        let title = std::fs::canonicalize(&dir).expect("canonical title folder");
+
+        let found = title_dll_file(Some(&title), "game.dll").expect("file inside the folder");
+        assert_eq!(found.parent(), Some(title.as_path()));
+
+        assert_eq!(title_dll_file(Some(&title), "missing.dll"), None);
+        assert_eq!(title_dll_file(Some(&title), "sub"), None);
+        assert_eq!(title_dll_file(Some(&title), "..\\evil.dll"), None);
+        assert_eq!(title_dll_file(Some(&title), "C:\\Windows\\evil.dll"), None);
+        assert_eq!(title_dll_file(None, "game.dll"), None);
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
+    fn load_title_dll_ignores_names_outside_the_folder() {
+        let dir = scratch("title-entry");
+        let outside = scratch("title-entry-outside");
+        let cache = scratch("title-entry-cache");
+        std::fs::write(outside.join("evil.dll"), b"MZ").expect("writing outside file");
+        let wanted = |_: &str| true;
+
+        for name in ["..\\evil.dll", "../evil.dll", "sub\\evil.dll"] {
+            let loaded = load_title_dll(name, &dir, &cache, &wanted).expect("skipped");
+            assert!(loaded.is_empty(), "{name}");
+        }
+        // A folder that does not exist holds no DLLs.
+        let missing = dir.join("absent");
+        let loaded = load_title_dll("game.dll", &missing, &cache, &wanted).expect("skipped");
+        assert!(loaded.is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
+        std::fs::remove_dir_all(&cache).ok();
+    }
 }
