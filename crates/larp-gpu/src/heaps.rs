@@ -63,6 +63,48 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 pub(crate) const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+/// A card heap's size where the card's budget is tight
+/// (`crate::cardmem::tight_budget`). Streamed geometry's chunks and ray
+/// tracing's come and go with the world; what leaves makes holes in heaps
+/// that others still lie in, and a heap goes back to the system only when
+/// it is empty. A heap of a quarter the size empties that much sooner: a
+/// session on an 8 GB card stood at 700 to 840 MB free in card heaps of
+/// [`HEAP`] with the card's use 2 GB past its budget. No smaller than
+/// [`MOST`], the largest piece.
+const HEAP_COMPACT: u64 = 32 << 20;
+
+/// The size of the next heap of `kind`: [`HEAP`], or on a tight-budget card
+/// [`HEAP_COMPACT`] for the card's; `LARP_BUF_HEAP_MB` (32 to 256) names
+/// the card's for the run.
+fn select_heap_size(override_mb: Option<&str>, kind: Kind, tight_budget: bool) -> u64 {
+    if kind != Kind::Card {
+        return HEAP;
+    }
+    if let Some(raw) = override_mb
+        && let Ok(mb) = raw.trim().parse::<u64>()
+        && (MOST >> 20..=256).contains(&mb)
+    {
+        return mb << 20;
+    }
+    if tight_budget { HEAP_COMPACT } else { HEAP }
+}
+
+fn heap_size(kind: Kind) -> u64 {
+    static ASKED: std::sync::LazyLock<Option<String>> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_BUF_HEAP_MB").ok());
+    let size = select_heap_size(ASKED.as_deref(), kind, kind == Kind::Card && crate::cardmem::tight_budget());
+    if kind == Kind::Card && size != HEAP {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "placed buffers: card heaps of {} MiB (LARP_BUF_HEAP_MB; {} MiB where the budget is not tight)",
+                size >> 20,
+                HEAP >> 20
+            );
+        });
+    }
+    size
+}
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 /// Let buffers made every frame keep reusing the spare under pressure.
@@ -98,11 +140,13 @@ struct Heap {
     free_bytes: u64,
     /// When a DEFAULT heap became completely free, cleared on reuse.
     empty_since: Option<u64>,
+    /// Its size ([`heap_size`] when it was made).
+    size: u64,
 }
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
     }
 }
 
@@ -133,9 +177,10 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// A heap of `kind` made: the driver call, counted and noted; `None` where the host refuses. With
 /// `latch`, the kind is committed from then on ([`refuse`]); a heap made ahead does not latch: its
 /// failure stops nothing but itself.
-fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<ID3D12Heap> {
+fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<(ID3D12Heap, u64)> {
+    let size = heap_size(kind);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -157,10 +202,10 @@ fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<ID3D12Heap> 
         refuse(&mut pools()[kind as usize], kind, latch);
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    Some(heap)
+    Some((heap, size))
 }
 
 /// A heap of `kind` the host refused to make: with `latch`, the kind is committed from then on
@@ -241,15 +286,15 @@ fn take(
     if acquired.is_some() && let Some(found) = find().ok()? {
         return Some(found);
     }
-    let heap = create(device, kind, true)?;
+    let (heap, size) = create(device, kind, true)?;
     if kind == Kind::Upload {
         crate::ahead::count(crate::ahead::counter::UPLOAD_HEAP_INLINE);
     }
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if size > len {
+        free.insert(len, size - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, empty_since: None };
+    let made = Heap { heap: heap.clone(), free, free_bytes: size - len, empty_since: None, size };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = put_in(pool, made);
@@ -356,7 +401,7 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
         UploadNeed::Make => {}
     }
     let made = crate::host::host_if_initialized().and_then(|host| create(&host.device, Kind::Upload, false));
-    let Some(heap) = made else { return Step::Failed };
+    let Some((heap, size)) = made else { return Step::Failed };
     let surplus = {
         let mut pools = pools();
         let pool = &mut pools[Kind::Upload as usize];
@@ -364,7 +409,7 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
             // Pieces given back meanwhile filled the empty-heap allowance.
             Some(heap)
         } else {
-            put_in(pool, Heap { heap, free: BTreeMap::from([(0, HEAP)]), free_bytes: HEAP, empty_since: None });
+            put_in(pool, Heap { heap, free: BTreeMap::from([(0, size)]), free_bytes: size, empty_since: None, size });
             None
         }
     };
@@ -374,7 +419,7 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
     let step = crate::texevents::fill_waiting_arena(&claim);
     drop(claim);
     if let Some(heap) = surplus {
-        release_heap(Kind::Upload, heap);
+        release_heap(Kind::Upload, heap, size);
         crate::ahead::count(crate::ahead::counter::UPLOAD_RELEASED_AHEAD);
     }
     step
@@ -431,7 +476,7 @@ fn hand_or_release(heap: ID3D12Heap) {
         None => {
             crate::ahead::want(crate::ahead::Job::Release);
         }
-        Some(heap) => release_heap(Kind::Upload, heap),
+        Some(heap) => release_heap(Kind::Upload, heap, HEAP),
     }
 }
 
@@ -453,7 +498,7 @@ pub(crate) fn release_one() -> crate::ahead::Step {
         heap
     };
     let _slot = Slot;
-    release_heap(Kind::Upload, heap);
+    release_heap(Kind::Upload, heap, HEAP);
     crate::ahead::count(crate::ahead::counter::UPLOAD_RELEASED_AHEAD);
     if handed().queue.is_empty() { crate::ahead::Step::Done } else { crate::ahead::Step::More }
 }
@@ -533,13 +578,13 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64, wake_arena: bool
         if kind == Kind::Upload {
             hand_or_release(h.heap);
         } else {
-            release_heap(kind, h.heap);
+            release_heap(kind, h.heap, h.size);
         }
     }
 }
 
-fn release_heap(kind: Kind, heap: ID3D12Heap) {
-    crate::hostmem::heap_of_pieces_gone(kind.place(), HEAP);
+fn release_heap(kind: Kind, heap: ID3D12Heap, size: u64) {
+    crate::hostmem::heap_of_pieces_gone(kind.place(), size);
     COUNT[3].fetch_add(1, Ordering::Relaxed);
     if kind == Kind::Upload {
         crate::ahead::count(crate::ahead::counter::UPLOAD_RELEASED);
@@ -566,7 +611,7 @@ pub(crate) fn trim_idle_card_spare() {
             .and_then(Option::take)
     };
     if let Some(h) = released {
-        release_heap(Kind::Card, h.heap);
+        release_heap(Kind::Card, h.heap, h.size);
     }
 }
 
@@ -703,6 +748,19 @@ mod tests {
         assert!(!spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS - 1));
         assert!(spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS));
         assert!(!spare_idle(Some(6_001), 6_001));
+    }
+
+    #[test]
+    fn card_heaps_are_compact_on_a_tight_budget_only() {
+        assert_eq!(select_heap_size(None, Kind::Card, true), HEAP_COMPACT);
+        assert_eq!(select_heap_size(None, Kind::Card, false), HEAP);
+        assert_eq!(select_heap_size(None, Kind::Upload, true), HEAP);
+        assert_eq!(select_heap_size(Some(" 64 "), Kind::Card, true), 64 << 20);
+        assert_eq!(select_heap_size(Some("64"), Kind::ReadBack, true), HEAP);
+        // No smaller than the largest piece, no larger than 256 MiB.
+        assert_eq!(select_heap_size(Some("16"), Kind::Card, true), HEAP_COMPACT);
+        assert_eq!(select_heap_size(Some("512"), Kind::Card, false), HEAP);
+        assert!(HEAP_COMPACT >= MOST && HEAP_COMPACT.is_multiple_of(STEP));
     }
 }
 

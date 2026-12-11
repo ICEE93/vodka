@@ -342,6 +342,32 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Makes null every host slot, in every shader-visible heap, that still
+/// shows one of `resources` (host resources by address), and lets the
+/// resource go (`host::HostHeap::unmake_showing`). How many slots.
+///
+/// [`view_slot_returning`] does this for a slot the title frees; this is
+/// for the slots it neither frees nor writes again. After a change of its
+/// settings some hundred of them still showed render-size targets the title
+/// had ended, and each held its target, and through it the whole heap the
+/// alias pool's host copies shared (`crate::poolheap`): 1.2 to 1.5 GB more
+/// at every change, for the run.
+pub(crate) fn unmake_showing(resources: &std::collections::HashSet<usize>) -> u32 {
+    if resources.is_empty() {
+        return 0;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0;
+    for &(_, _, heap) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped, which
+        // takes the lock held here).
+        if let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get() {
+            n += host.unmake_showing(resources);
+        }
+    }
+    n
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
