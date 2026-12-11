@@ -62,9 +62,10 @@ unsafe extern "C" {
 /// The texture pools in the shim, including the extra texture heap tiers.
 pub(crate) const POOLS: usize = 5;
 
-/// Top-tier block sizes. Keep the branch's compact mode below a 10 GiB local budget.
+/// Top-tier block sizes. Keep the branch's compact mode below a 10 GiB local budget
+/// at 16 MiB (4/8/16 MiB pools) to cut wasted free slack in D3D12MA heaps on 8 GB GPUs.
 const BLOCK: u64 = 64 << 20;
-const BLOCK_COMPACT: u64 = 32 << 20;
+const BLOCK_COMPACT: u64 = 16 << 20;
 
 fn select_block_size(override_mb: Option<&str>, tight_budget: bool) -> u64 {
     if let Some(raw) = override_mb

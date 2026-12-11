@@ -1843,8 +1843,16 @@ impl Store {
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
+/// On tight-budget cards (target under 8 GiB, e.g. 8 GB GPUs) cap retained
+/// evicted mips at 64 MiB so active textures and RT keep VRAM residency.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    cap.unwrap_or_else(|| {
+        if target < (8 << 30) {
+            64 << 20
+        } else {
+            (target / 24).clamp(128 << 20, 512 << 20)
+        }
+    })
 }
 
 /// Minimum kept mip textures retained even while over the VRAM target
@@ -3226,8 +3234,9 @@ mod kept_limit_tests {
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(0, None), 128 << 20);
-        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
+        assert_eq!(kept_limit(0, None), 64 << 20);
+        assert_eq!(kept_limit(6500 << 20, None), 64 << 20);
+        assert_eq!(kept_limit(9600 << 20, None), 400 << 20);
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);

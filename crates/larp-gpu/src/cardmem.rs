@@ -117,24 +117,39 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
-    /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// What the layer aims to stay under: on tight-budget (<10 GiB) cards keep a
+    /// wider safety margin (`budget / 12`, at least [`MARGIN_TIGHT`]) so WDDM does
+    /// not begin spilling critical pools into shared system memory; on larger cards
+    /// keep a sixteenth of the budget, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        let margin = if self.budget < SHARE_UNDER {
+            (self.budget / 12).max(MARGIN_TIGHT)
+        } else {
+            (self.budget / 16).max(MARGIN_LEAST)
+        };
+        self.budget.saturating_sub(margin)
     }
 
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
-    /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// textures of the next frames take with no heap made. On tight-budget
+    /// (<10 GiB) cards cap this at [`RESERVE_TIGHT`] so evicted textures free
+    /// VRAM sooner; on larger cards keep a sixteenth of the budget, between
+    /// [`RESERVE_LEAST`] and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        if self.budget < SHARE_UNDER {
+            RESERVE_TIGHT
+        } else {
+            (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        }
     }
 }
 
 /// The least margin between the budget and the target.
 const MARGIN_LEAST: u64 = 256 << 20;
+const MARGIN_TIGHT: u64 = 384 << 20;
 /// The bounds of [`Figures::reserve`].
+const RESERVE_TIGHT: u64 = 128 << 20;
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
@@ -514,15 +529,25 @@ fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
 /// guides are about 100 MB and frame generation's input copies 30 to 45 MB
 /// a frame held, and the runtimes' own share is not reported.
 const UPSCALER_ROOM: u64 = 512 << 20;
+/// Extra headroom held on `<SHARE_UNDER` cards when Ray Reconstruction or
+/// frame generation is actively allocating host buffers.
+const UPSCALER_ACTIVE_EXTRA: u64 = 256 << 20;
 
 /// The use the copies placed on the card may bring the card's to: four
-/// fifths of the budget, less [`UPSCALER_ROOM`] on a card under
-/// [`SHARE_UNDER`] with Ray Reconstruction or frame generation on. A copy
-/// past it is placed in the PC's memory, which costs reads over the bus;
-/// past the budget the system pages and the device is removed.
+/// fifths of the budget, always reserving [`UPSCALER_ROOM`] on a card under
+/// [`SHARE_UNDER`] (even during initial load before DLSS-G arms, so cold
+/// copies do not crowd out textures/RT/alias-pool) plus [`UPSCALER_ACTIVE_EXTRA`]
+/// once Ray Reconstruction or frame generation is active. A copy past it is
+/// placed in the PC's memory, which costs reads over the bus; past the budget
+/// the system pages and the device is removed.
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     let cap = budget / 10 * 8;
-    if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+    if budget < SHARE_UNDER {
+        let reserve = if upscaler { UPSCALER_ROOM + UPSCALER_ACTIVE_EXTRA } else { UPSCALER_ROOM };
+        cap.saturating_sub(reserve)
+    } else {
+        cap
+    }
 }
 
 /// Whether Ray Reconstruction or frame generation is on, so takes card
@@ -671,7 +696,10 @@ mod tests {
     use super::*;
 
     fn copy_budget() -> Look {
-        let figures = Some(Figures { budget: 1000 << 20, system: 1000 << 20, used: 700 << 20 });
+        // A card at the 10 GiB gate: placement_cap is four fifths of the
+        // budget, with no tight-card upscaler reserve, so these tests measure
+        // the accounting alone. 100 MiB of room remains.
+        let figures = Some(Figures { budget: 10 << 30, system: 10 << 30, used: (8 << 30) - (100 << 20) });
         Look { frame: 0, at: None, figures, heaps: 0, placed: 0, in_flight: 0 }
     }
 
@@ -725,15 +753,15 @@ mod tests {
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
         let plain = placement_cap(EIGHT_GB_BUDGET, false);
         let upscaled = placement_cap(EIGHT_GB_BUDGET, true);
-        assert_eq!(plain, EIGHT_GB_BUDGET / 10 * 8, "with neither on, as before");
-        assert_eq!(plain - upscaled, UPSCALER_ROOM);
+        assert_eq!(plain, (EIGHT_GB_BUDGET / 10 * 8).saturating_sub(UPSCALER_ROOM));
+        assert_eq!(plain - upscaled, UPSCALER_ACTIVE_EXTRA);
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 4 * GIB };
         assert_eq!(placement_room_since(f, 0, true), upscaled - 4 * GIB);
         assert_eq!(placement_room_since(f, 0, false), plain - 4 * GIB);
-        // A placement that fits under four fifths but eats the upscaler's room is refused.
+        // A placement that fits under the plain cap but eats the active upscaler room is refused.
         let f = Figures { used: upscaled, ..f };
         assert_eq!(placement_room_since(f, 0, true), 0);
-        assert!(placement_room_since(f, 0, false) >= UPSCALER_ROOM);
+        assert!(placement_room_since(f, 0, false) >= UPSCALER_ACTIVE_EXTRA);
     }
 
     #[test]
@@ -758,8 +786,11 @@ mod tests {
     }
 
     #[test]
-    fn the_target_is_unchanged_by_the_upscaler_room() {
+    fn tight_cards_keep_a_wider_target_margin_and_smaller_reserve() {
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
-        assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 16);
+        assert_eq!(f.target(), EIGHT_GB_BUDGET - (EIGHT_GB_BUDGET / 12).max(MARGIN_TIGHT));
+        assert_eq!(f.reserve(), RESERVE_TIGHT);
+        let big = Figures { budget: 16 * GIB, system: 16 * GIB, used: 0 };
+        assert_eq!(big.target(), 16 * GIB - 16 * GIB / 16);
     }
 }
