@@ -16,6 +16,9 @@ Packages existing builds. Both must carry a build ID of the current commit, from
 of this script.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes to tracked files (test builds only).
+.PARAMETER KeepBuild
+Keeps the debug and Tracy build trees after packaging. By default they are removed, since they
+are not part of the release and can take several GB.
 .EXAMPLE
 .\scripts\build-release.ps1 -TargetDir F:\DevCaches\vodka-fat
 #>
@@ -24,6 +27,7 @@ param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [switch]$SkipBuild,
     [switch]$AllowDirty,
+    [switch]$KeepBuild,
     [switch]$Help
 )
 
@@ -353,3 +357,14 @@ try {
 }
 
 Write-Host "Wrote $(Join-Path $dist $zipName) and SHA256SUMS.txt: v$version, build $buildId ($(@($shaderFiles).Count) shader files)."
+
+# Build intermediates are not part of the release. The debug tree is the
+# largest (several GB); the Tracy tree belongs to the profiling edition.
+if (-not $KeepBuild) {
+    foreach ($name in @('debug', 'tracy', 'tmp', 'shader-replace')) {
+        $path = Join-Path $TargetDir $name
+        if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}

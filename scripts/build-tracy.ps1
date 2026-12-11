@@ -118,6 +118,15 @@ goes, then A/B the fix in the release.
     Write-Host "Tracy edition: $dest"
     Write-Host "SHA256:        $hash"
     Get-Item $dest | Select-Object FullName, Length, LastWriteTime
+
+    # The profile tree is an intermediate; the edition is the copy. The
+    # debug tree belongs to other builds and is the largest.
+    foreach ($name in @('debug', 'tracy')) {
+        $path = Join-Path $root "target\$name"
+        if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 } finally {
     $env:RUSTFLAGS = $previous.RUSTFLAGS
     $env:CARGO_ENCODED_RUSTFLAGS = $previous.CARGO_ENCODED_RUSTFLAGS
