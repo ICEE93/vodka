@@ -1642,12 +1642,34 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
-/// How many workers make pipelines: returns `(steady, while_held)`.
+/// Free physical RAM each pipeline worker is sized for at the start
+/// ([`fit_to_free_ram`]): a translation and the driver's compile, with the
+/// title loading alongside (#244: 8 workers on a 32 GiB PC still ran it
+/// out of physical RAM).
+const PHYS_PER_WORKER: u64 = 3 << 29;
+
+/// `(steady, while_held)` worker counts fitted to `avail_phys` bytes of free
+/// physical RAM at the start: one per [`PHYS_PER_WORKER`] at most, never
+/// under [`THROTTLED_WORKERS`] (nor over the counts given); as given when
+/// it is not known.
+fn fit_to_free_ram(counts: (usize, usize), avail_phys: Option<u64>) -> (usize, usize) {
+    let (steady, while_held) = counts;
+    let Some(avail) = avail_phys else {
+        return counts;
+    };
+    let cap = usize::try_from(avail / PHYS_PER_WORKER).unwrap_or(usize::MAX).max(THROTTLED_WORKERS);
+    (steady.min(cap), while_held.min(cap))
+}
+
+/// How many workers make pipelines: returns `(steady, while_held)`, by the
+/// CPU and installed RAM, fitted to the free physical RAM at the start
+/// ([`fit_to_free_ram`]).
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
+    let avail_phys = memory_status().map(|m| m.ull_avail_phys);
     let env_val = std::env::var("LARP_PIPELINE_WORKERS")
         .or_else(|_| std::env::var("LARP_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
@@ -1662,9 +1684,19 @@ fn worker_count() -> (usize, usize) {
     };
     let (workers, while_held) = match asked {
         Some(n) => (n, n),
-        None => (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
+        None => fit_to_free_ram(
+            (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
+            avail_phys,
+        ),
     };
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    tracing::info!(
+        workers,
+        while_held,
+        logical,
+        ram_gib = ?ram_gib,
+        avail_phys_mb = ?avail_phys.map(|b| b >> 20),
+        "host pipeline workers: started"
+    );
     (workers, while_held)
 }
 
@@ -1696,41 +1728,70 @@ pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Optio
     }
 }
 
-/// Issue #129 / #239 / PR #209: during bulk first-time pipeline compilation,
-/// cap extra workers (`worker >= 2`) if Windows commit headroom OR available
-/// physical RAM drops below 2 GiB until both recover above 3 GiB (or bulk
-/// compilation ends), preventing OOM / pagefile thrashing without deadlocking
-/// popped jobs.
+/// The headroom under which bulk compilation keeps a single worker taking
+/// new pipelines ([`wait_for_commit_headroom`]; #244: throttled to
+/// [`THROTTLED_WORKERS`], physical RAM still ran out).
+const CRITICAL_BYTES: u64 = 1 << 30;
+/// The headroom at which the workers paused under [`COMMIT_LOW_BYTES`] take
+/// new pipelines again.
+const RESUME_BYTES: u64 = 3 << 30;
+
+/// The bulk-compile throttle's band of pipeline worker `worker`: the band's
+/// index, the headroom under which it takes no new pipeline, the headroom at
+/// which it takes them again, and how many workers keep taking them while
+/// it waits. Workers [`THROTTLED_WORKERS`] and up wait under
+/// [`COMMIT_LOW_BYTES`] until [`RESUME_BYTES`]; the ones under it but the
+/// first under [`CRITICAL_BYTES`] until [`COMMIT_LOW_BYTES`]. The first
+/// never waits (`None`), so the queue always drains.
+fn throttle_band(worker: usize) -> Option<(usize, u64, u64, usize)> {
+    match worker {
+        0 => None,
+        w if w < THROTTLED_WORKERS => Some((1, CRITICAL_BYTES, COMMIT_LOW_BYTES, 1)),
+        _ => Some((0, COMMIT_LOW_BYTES, RESUME_BYTES, THROTTLED_WORKERS)),
+    }
+}
+
+/// Whether pipeline worker `worker` waits before it takes a new pipeline
+/// during a bulk compile, with `headroom` bytes left ([`avail_memory_headroom`]'s
+/// lower) and its band waiting already (`band_waits`) or not: under its
+/// band's pause line, or under its resume line while the band waits.
+fn throttled(worker: usize, headroom: u64, band_waits: bool) -> bool {
+    throttle_band(worker)
+        .is_some_and(|(_, pause, resume, _)| headroom < pause || band_waits && headroom < resume)
+}
+
+/// Issue #129 / #239 / #244 / PR #209: during bulk first-time pipeline
+/// compilation, before each pipeline a worker takes (a `GlobalMemoryStatusEx`
+/// call, under a microsecond), stop the workers past the first two while
+/// Windows commit headroom or available physical RAM is under 2 GiB, until
+/// both are back over 3 GiB, and the second as well while one is under
+/// 1 GiB, until both are back over 2 GiB ([`throttle_band`]); or until bulk
+/// compilation ends. The first worker never stops, and a worker stops only
+/// before it takes a pipeline, so no taken pipeline is held up. Compiles
+/// already running go on to their end.
 fn wait_for_commit_headroom(worker: usize) {
-    const RESUME_BYTES: u64 = 3 << 30;
-    const SAMPLE_STRIDE: u64 = 8;
+    static WAITING: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    static WARNED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 
-    static CHECKS: AtomicU64 = AtomicU64::new(0);
-    static THROTTLED: AtomicBool = AtomicBool::new(false);
-    static WARNED: AtomicBool = AtomicBool::new(false);
-
-    if worker < THROTTLED_WORKERS {
+    let Some((band, _, _, kept)) = throttle_band(worker) else {
         return;
-    }
-    let already = THROTTLED.load(Ordering::Relaxed);
-    if !already && !CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
-        return;
-    }
+    };
     let Some((mut commit, mut phys)) = avail_memory_headroom() else {
         return;
     };
-    if !already && commit >= COMMIT_LOW_BYTES && phys >= COMMIT_LOW_BYTES {
+    if !throttled(worker, commit.min(phys), WAITING[band].load(Ordering::Relaxed)) {
         return;
     }
-    THROTTLED.store(true, Ordering::Relaxed);
-    if !WARNED.swap(true, Ordering::Relaxed) {
+    WAITING[band].store(true, Ordering::Relaxed);
+    if !WARNED[band].swap(true, Ordering::Relaxed) {
         tracing::warn!(
             avail_commit_mb = commit >> 20,
             avail_phys_mb = phys >> 20,
-            "host pipeline workers: low Windows memory headroom; throttling bulk compile to 2 workers until memory drains"
+            workers = kept,
+            "host pipeline workers: low Windows memory headroom; throttling bulk compile until memory drains"
         );
     }
-    while (commit < RESUME_BYTES || phys < RESUME_BYTES) && bulk_building() {
+    while throttled(worker, commit.min(phys), true) && bulk_building() {
         std::thread::sleep(Duration::from_millis(100));
         match avail_memory_headroom() {
             Some((c, p)) => {
@@ -1740,7 +1801,7 @@ fn wait_for_commit_headroom(worker: usize) {
             None => break,
         }
     }
-    THROTTLED.store(false, Ordering::Relaxed);
+    WAITING[band].store(false, Ordering::Relaxed);
 }
 
 /// Whether bulk startup/loading pipeline compilation is active (menu hold or
@@ -2190,5 +2251,50 @@ mod tests {
         assert!(!leaves(15, 12, true));
         assert!(leaves(15, 12, false));
         assert!(!leaves(11, 12, false));
+    }
+
+    #[test]
+    fn worker_counts_fit_the_free_ram_at_the_start() {
+        // Plenty free (or not known): as by CPU and installed RAM.
+        assert_eq!(fit_to_free_ram((8, 8), None), (8, 8));
+        assert_eq!(fit_to_free_ram((8, 8), Some(20 * GIB)), (8, 8));
+        assert_eq!(fit_to_free_ram((12, 16), Some(48 * GIB)), (12, 16));
+        assert_eq!(fit_to_free_ram((8, 8), Some(12 * GIB)), (8, 8));
+        // Less: one worker per 1.5 GiB free.
+        assert_eq!(fit_to_free_ram((8, 8), Some(9 * GIB)), (6, 6));
+        assert_eq!(fit_to_free_ram((12, 16), Some(16 * GIB)), (10, 10));
+        assert_eq!(fit_to_free_ram((8, 8), Some(6 * GIB - 1)), (3, 3));
+        // Never under two, nor over what was given.
+        assert_eq!(fit_to_free_ram((8, 8), Some(GIB)), (2, 2));
+        assert_eq!(fit_to_free_ram((8, 8), Some(0)), (2, 2));
+        assert_eq!(fit_to_free_ram((2, 4), Some(0)), (2, 2));
+        assert_eq!(fit_to_free_ram((1, 1), Some(0)), (1, 1));
+        // The burst count is never under the steady one.
+        for avail in [0, GIB, 4 * GIB, 9 * GIB, 64 * GIB] {
+            let (steady, held) = fit_to_free_ram((12, 16), Some(avail));
+            assert!(held >= steady, "{avail}");
+        }
+    }
+
+    #[test]
+    fn bulk_compile_throttle_keeps_fewer_workers_as_memory_runs_out() {
+        let taking =
+            |headroom: u64, waits: bool| (0..8).filter(|&w| !throttled(w, headroom, waits)).count();
+        // Plenty: every worker takes pipelines.
+        assert_eq!(taking(8 * GIB, false), 8);
+        assert_eq!(taking(COMMIT_LOW_BYTES, false), 8);
+        // Under 2 GiB: two; under 1 GiB: one, never none.
+        assert_eq!(taking(COMMIT_LOW_BYTES - 1, false), THROTTLED_WORKERS);
+        assert_eq!(taking(CRITICAL_BYTES, false), THROTTLED_WORKERS);
+        assert_eq!(taking(CRITICAL_BYTES - 1, false), 1);
+        assert_eq!(taking(0, true), 1);
+        assert!(!throttled(0, 0, true));
+        // A band that waits goes on waiting until its resume line.
+        assert!(throttled(2, RESUME_BYTES - 1, true));
+        assert!(!throttled(2, RESUME_BYTES, true));
+        assert!(!throttled(2, RESUME_BYTES - 1, false));
+        assert!(throttled(1, COMMIT_LOW_BYTES - 1, true));
+        assert!(!throttled(1, COMMIT_LOW_BYTES, true));
+        assert!(!throttled(1, COMMIT_LOW_BYTES - 1, false));
     }
 }
