@@ -667,7 +667,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let made_here_flag = claim(p);
+    let made_here_flag = make_here_allowed() && claim(p);
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
@@ -974,7 +974,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
-    if !p.computes() && claim(p) {
+    if !p.computes() && make_here_allowed() && claim(p) {
         make_here(p);
     } else {
         bump(p);
