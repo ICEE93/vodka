@@ -728,6 +728,57 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     1
 }
 
+/// The bytes a range of `n` pages at `base` covers, or none where it is not
+/// a range that can be changed: `n * PAGE` or `base + n * PAGE` wraps, or a
+/// nonempty range does not start on a whole page. Kept apart from
+/// `mapping_range` so a raw page list is validated before it becomes a
+/// slice: `n` is the title's and a huge one must not reach `from_raw_parts`.
+fn mapping_len(base: usize, n: usize) -> Option<usize> {
+    let len = n.checked_mul(PAGE)?;
+    // An empty range changes nothing; no alignment to ask of it.
+    if len > 0 && !base.is_multiple_of(PAGE) {
+        return None;
+    }
+    base.checked_add(len)?;
+    Some(len)
+}
+
+/// Whether `n` values of `T` fit the bound `from_raw_parts` needs: its
+/// `n * size_of::<T>()` must neither wrap nor exceed `isize::MAX`. Checked
+/// before a title's count becomes a slice, so a huge one is refused first.
+fn slice_fits<T>(n: usize) -> bool {
+    n.checked_mul(std::mem::size_of::<T>())
+        .is_some_and(|bytes| bytes <= isize::MAX as usize)
+}
+
+/// The bytes a mapping of `n` pages at `base` changes, or none where the
+/// title's numbers do not name a range that can be changed: `n * PAGE` or
+/// `base + n * PAGE` wraps, a nonempty range does not start on a whole
+/// page, or (for a map) a page is not one the title holds. Checked before
+/// `unmap`, so a bad call leaves the mapping it names as it is.
+///
+/// The range is checked before `pages` is read: `n` is the title's, and a
+/// huge one must not reach `from_raw_parts`, whose `n * size_of::<usize>()`
+/// could itself wrap.
+fn mapping_range(physical: &Physical, base: usize, n: usize, pages: *const usize) -> Option<usize> {
+    let len = mapping_len(base, n)?;
+    if !pages.is_null() {
+        // SAFETY: the title passes `n` page numbers, and `n` is now one the
+        // range check holds; a null pointer is no list at all.
+        let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+        if !pages.iter().all(|page| physical.pages.contains_key(page)) {
+            return None;
+        }
+    }
+    Some(len)
+}
+
+/// Where page `i` of a mapping at `base` lies, or none where `i * PAGE` or
+/// `base + i * PAGE` wraps.
+fn page_address(base: usize, i: usize) -> Option<usize> {
+    i.checked_mul(PAGE).and_then(|offset| base.checked_add(offset))
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -739,19 +790,36 @@ pub extern "system" fn XMemMapPhysicalPages(
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
+    // The range and every page are checked before anything changes: `unmap`
+    // below takes the destination's views away, and failing after it would
+    // leave the old mapping gone with nothing in its place. `mapping_range`
+    // checks the range before it reads `pages`, so a huge `n` never becomes
+    // a slice.
+    let Some(len) = mapping_range(&physical, base, n, pages) else {
+        tracing::warn!(
+            n,
+            at = format_args!("{base:#x}"),
+            "XMemMapPhysicalPages: range or page"
+        );
+        return std::ptr::null_mut();
+    };
+    let given = (!pages.is_null()).then(|| {
+        // SAFETY: the title passes `n` page numbers, unless `pages` is null,
+        // and `mapping_range` holds `n` to a range it checked.
+        unsafe { std::slice::from_raw_parts(pages, n) }
+    });
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
     // and under Wine each of those holds the lock over the process's memory
     // map across wineserver requests, which every write-watch asking and
     // protection change of ours waits for. Pages that stay where they are
     // show the same bytes: nothing is told to the GPU side either.
-    if !pages.is_null() && n > 0 {
-        // SAFETY: the title passes `n` page numbers.
-        let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
-        if shown_already(&physical, base, wanted) {
-            larp_gpu::mapping_note(3, n as u64);
-            return address;
-        }
+    if let Some(given) = given
+        && !given.is_empty()
+        && shown_already(&physical, base, given)
+    {
+        larp_gpu::mapping_note(3, n as u64);
+        return address;
     }
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
@@ -771,29 +839,27 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the range again; go on if it lies inside the range waited for, else
     // wait again over the union of the two. The lock order is then the
     // spans' wait before the table, never the table and then the wait.
-    let (from, to) = reach(&physical, base, n * PAGE);
-    let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
+    let (from, to) = reach(&physical, base, len);
+    let (from, to) = if given.is_none() { (from, to) } else { joins(&physical, from, to) };
     let _changing = larp_gpu::title_memory_remapping(from, to - from);
-    unmap(&mut physical, base, n * PAGE);
-    if pages.is_null() {
+    unmap(&mut physical, base, len);
+    let Some(given) = given else {
         return address;
-    }
-    // SAFETY: the title passes `n` page numbers.
-    let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+    };
     // Pages mapped for the first time take their places by their
     // addresses (`Physical::slice`).
     let wanted = physical.wanted(base);
-    for (k, page) in pages.iter().enumerate() {
+    for (k, page) in given.iter().enumerate() {
         physical.slice(*page, wanted.map(|w| w + k));
     }
     let mut i = 0;
     while i < n {
-        let Some(first) = physical.placed(pages[i]) else {
-            tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
+        let Some(first) = physical.placed(given[i]) else {
+            tracing::warn!(page = given[i], "XMemMapPhysicalPages: unknown page");
             return std::ptr::null_mut();
         };
         // One view per run of consecutive slices of one section.
-        let run = 1 + pages[i + 1..]
+        let run = 1 + given[i + 1..]
             .iter()
             .zip(1..)
             .take_while(|&(page, k)| {
@@ -802,7 +868,7 @@ pub extern "system" fn XMemMapPhysicalPages(
                 })
             })
             .count();
-        if let Some(next) = pages.get(i + run).and_then(|page| physical.placed(*page)) {
+        if let Some(next) = given.get(i + run).and_then(|page| physical.placed(*page)) {
             let why = if Arc::ptr_eq(&next.section, &first.section) {
                 larp_gpu::ViewShort::Place
             } else {
@@ -810,7 +876,11 @@ pub extern "system" fn XMemMapPhysicalPages(
             };
             larp_gpu::title_memory_view_short(why, 1);
         }
-        if !map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
+        let Some(at) = page_address(base, i) else {
+            tracing::warn!(page = given[i], "XMemMapPhysicalPages: address");
+            return std::ptr::null_mut();
+        };
+        if !map_joined(&mut physical, at, run * PAGE, first) {
             return std::ptr::null_mut();
         }
         i += run;
@@ -898,6 +968,11 @@ fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
 /// (the title passes 0 for addresses to clear).
+///
+/// The count, every address and every page are checked before a slice is
+/// built from the title's pointers or a mapping changes: a huge `n` must
+/// not make `from_raw_parts`' `n * size_of::<T>()` wrap, and a bad address
+/// or page must leave every mapping the call names as it is.
 pub extern "system" fn XMemMapPhysicalPagesScatter(
     addresses: *const *mut c_void,
     n: usize,
@@ -906,6 +981,63 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    // Hold `n` to what slices of the addresses and of the page numbers can
+    // describe, and the pointers to an alignment a slice needs, before
+    // either is built.
+    if !slice_fits::<*mut c_void>(n)
+        || (!pages.is_null() && !slice_fits::<usize>(n))
+        || !(addresses as usize).is_multiple_of(std::mem::align_of::<*mut c_void>())
+        || (!pages.is_null() && !(pages as usize).is_multiple_of(std::mem::align_of::<usize>()))
+    {
+        tracing::warn!(n, "XMemMapPhysicalPagesScatter: n");
+        return 0;
+    }
+    // SAFETY: `addresses` is non-null and aligned, and `n` is the title's
+    // count, now one a slice of pointers can describe.
+    let addresses = unsafe { std::slice::from_raw_parts(addresses, n) };
+    // SAFETY: as above, unless `pages` is null, and then there is no list.
+    let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) });
+    let clear = |i: usize| pages.is_none_or(|p| p[i] == 0);
+    // Every address names a whole page whose end does not wrap, and every
+    // page is one the title holds, checked before any mapping changes. The
+    // table is held while the pages are looked up; the calls that change
+    // mappings below take it again themselves.
+    let shown: Vec<bool> = {
+        let physical = physical();
+        for (i, address) in addresses.iter().enumerate() {
+            let base = *address as usize;
+            if mapping_len(base, 1).is_none() {
+                tracing::warn!(
+                    n,
+                    at = format_args!("{base:#x}"),
+                    "XMemMapPhysicalPagesScatter: address"
+                );
+                return 0;
+            }
+            if let Some(pages) = pages
+                && pages[i] != 0
+                && !physical.pages.contains_key(&pages[i])
+            {
+                tracing::warn!(page = pages[i], "XMemMapPhysicalPagesScatter: unknown page");
+                return 0;
+            }
+        }
+        // Pages shown already where the title maps them stay out of the runs
+        // (a run with one of them inside would be taken away and mapped again
+        // whole, a gap over a page that does not change).
+        (0..n)
+            .map(|i| {
+                pages.is_some_and(|pages| {
+                    pages[i] != 0
+                        && shown_already(
+                            &physical,
+                            addresses[i] as usize,
+                            std::slice::from_ref(&pages[i]),
+                        )
+                })
+            })
+            .collect()
+    };
     // Addresses that follow one another and are all mapped or all cleared
     // go to `XMemMapPhysicalPages` as one run: one view for the pages that
     // also follow one another in their section, one call to take a run
@@ -919,11 +1051,6 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     // (`larp_gpu::title_memory_remapping`'s handler).
     #[cfg(feature = "diagnostics")]
     {
-        // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
-        let (addresses, pages) = unsafe {
-            (std::slice::from_raw_parts(addresses, n), (!pages.is_null()).then(|| std::slice::from_raw_parts(pages, n)))
-        };
-        let clear = |i: usize| pages.is_none_or(|p| p[i] == 0);
         let runs = (0..n)
             .filter(|&i| i == 0 || addresses[i] as usize != addresses[i - 1] as usize + PAGE || clear(i) != clear(i - 1))
             .count();
@@ -943,22 +1070,6 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         IN_SCATTER.set(true);
         Scattering
     };
-    // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
-    let address = |i: usize| unsafe { *addresses.add(i) };
-    // SAFETY: as above.
-    let clear = |i: usize| pages.is_null() || unsafe { *pages.add(i) } == 0;
-    // Pages shown already where the title maps them stay out of the runs
-    // (a run with one of them inside would be taken away and mapped again
-    // whole, a gap over a page that does not change).
-    let shown: Vec<bool> = {
-        let physical = physical();
-        (0..n)
-            .map(|i| {
-                // SAFETY: inside the title's `n` pages.
-                !clear(i) && shown_already(&physical, address(i) as usize, unsafe { std::slice::from_raw_parts(pages.add(i), 1) })
-            })
-            .collect()
-    };
     let mut i = 0;
     while i < n {
         if shown[i] {
@@ -967,16 +1078,18 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
             continue;
         }
         let mut run = 1;
-        while i + run < n
+        while run < n - i
             && !shown[i + run]
-            && address(i + run) as usize == address(i) as usize + run * PAGE
+            && page_address(addresses[i] as usize, run) == Some(addresses[i + run] as usize)
             && clear(i + run) == clear(i)
         {
             run += 1;
         }
-        // SAFETY: inside the title's `n` pages.
-        let page = if clear(i) { std::ptr::null() } else { unsafe { pages.add(i) } };
-        if XMemMapPhysicalPages(address(i), run, page).is_null() {
+        let page = match pages {
+            Some(pages) if pages[i] != 0 => &pages[i] as *const usize,
+            _ => std::ptr::null(),
+        };
+        if XMemMapPhysicalPages(addresses[i], run, page).is_null() {
             return 0;
         }
         i += run;
@@ -1622,5 +1735,75 @@ mod placeholder_tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+
+    /// A section of `pages` pages with no host handle: these tests read and
+    /// write only the table, they never map it.
+    fn bare_section(pages: usize) -> Arc<Section> {
+        Arc::new(Section(
+            std::ptr::null_mut(),
+            (0..pages.div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(u64::MAX))
+                .collect(),
+            pages * PAGE,
+            Mutex::default(),
+            false,
+        ))
+    }
+
+    /// A huge page count, a wrapped address or a page the title does not
+    /// hold is refused by `mapping_range` before `unmap`, and the mapping
+    /// the check saw stays as it was.
+    #[test]
+    fn a_huge_count_and_a_bad_page_are_refused_before_unmap() {
+        let base = 0x2000_0000usize;
+        let section = bare_section(4);
+        let mut physical = Physical::default();
+        physical.pages.insert(7, Page { section: section.clone(), place: Some(0) });
+        physical.views.insert(base, (PAGE, Slice { section, index: 0 }));
+
+        // `n * PAGE` wraps, or `base + n * PAGE` does.
+        assert_eq!(mapping_range(&physical, base, usize::MAX, std::ptr::null()), None);
+        assert_eq!(mapping_range(&physical, usize::MAX, 2, std::ptr::null()), None);
+        // A map is refused whole when one page is not the title's.
+        assert_eq!(mapping_range(&physical, base, 2, [7, 8].as_ptr()), None);
+        // An unaligned range is refused; an empty one asks nothing.
+        assert_eq!(mapping_range(&physical, base + 1, 1, [7].as_ptr()), None);
+        assert_eq!(mapping_range(&physical, base + 1, 0, std::ptr::null()), Some(0));
+        // A valid range, and the mapping left as it was.
+        assert_eq!(mapping_range(&physical, base, 1, [7].as_ptr()), Some(PAGE));
+        assert_eq!(physical.views.len(), 1, "a refused call changes no mapping");
+
+        // Each page's address is checked too.
+        assert_eq!(page_address(base, usize::MAX), None);
+        assert_eq!(page_address(usize::MAX, 1), None);
+        assert_eq!(page_address(base, 3), Some(base + 3 * PAGE));
+    }
+
+    /// A huge `n` is refused before `from_raw_parts`: the range check runs
+    /// first, so no oversized slice is ever built from the title's count.
+    #[test]
+    fn a_huge_count_is_refused_before_a_slice_is_built() {
+        let page = [7usize];
+        // SAFETY: the range check refuses before the pointer is read; it is
+        // a plain pointer to our own page number either way.
+        let mapped = XMemMapPhysicalPages(0x2000_0000usize as *mut c_void, usize::MAX, page.as_ptr());
+        assert!(mapped.is_null(), "a count no range can hold maps nothing");
+    }
+
+    /// A huge scatter count is refused before either slice is built: the
+    /// address slice would need `usize::MAX * size_of::<*mut c_void>()`,
+    /// which wraps, so `n` is checked first and no oversized slice exists.
+    #[test]
+    fn a_huge_scatter_count_is_refused_before_a_slice_is_built() {
+        let addresses = [0x2000_0000usize as *mut c_void];
+        let page = [7usize];
+        // SAFETY: the count is refused before either pointer is read; they
+        // are plain pointers to our own one-element arrays.
+        let mapped = XMemMapPhysicalPagesScatter(addresses.as_ptr(), usize::MAX, page.as_ptr());
+        assert_eq!(mapped, 0, "a count no slice can hold maps nothing");
+        // The null-page form (every address cleared) is refused the same.
+        let mapped = XMemMapPhysicalPagesScatter(addresses.as_ptr(), usize::MAX, std::ptr::null());
+        assert_eq!(mapped, 0, "a count no slice can hold unmaps nothing");
     }
 }
