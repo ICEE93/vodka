@@ -176,7 +176,9 @@ fn add(pool: Pool, place: Place, bytes: u64) {
 }
 
 fn sub(pool: usize, place: usize, bytes: u64) {
-    BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
+    // Saturating: a release with no matching add (a piece given back twice)
+    // must not wrap the pool to ~2^64 and hide it from `total`.
+    let _ = BYTES[pool][place].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(bytes)));
 }
 
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
@@ -210,7 +212,7 @@ pub(crate) fn heap_of_pieces(place: Place, bytes: u64) {
 
 /// A heap [`heap_of_pieces`] counted was released.
 pub(crate) fn heap_of_pieces_gone(place: Place, bytes: u64) {
-    HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
+    let _ = HEAPS[place as usize].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(bytes)));
 }
 
 /// A piece of `bytes` of a heap of `crate::heaps`' at `place` was taken for
@@ -223,7 +225,7 @@ pub(crate) fn piece(pool: Pool, place: Place, bytes: u64) {
 /// A piece [`piece`] counted was given back.
 pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
     sub(pool as usize, place as usize, bytes);
-    IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
+    let _ = IN_HEAPS[place as usize].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(bytes)));
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
@@ -315,7 +317,11 @@ pub(crate) struct Account {
 impl Account {
     /// What the layer took at `place`: its pools and its heaps' free space.
     pub(crate) fn total(&self, place: Place) -> u64 {
-        self.pools.iter().map(|p| p[place as usize]).sum::<u64>() + self.free[place as usize]
+        self.pools
+            .iter()
+            .map(|p| p[place as usize])
+            .fold(0u64, u64::saturating_add)
+            .saturating_add(self.free[place as usize])
     }
 
     /// The pools at `place` with bytes, largest first.
@@ -487,5 +493,25 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
         tracing::info!("{msg}");
     } else {
         tracing::debug!("{msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A piece given back twice takes its pool no lower than it was: the
+    /// account saturates, so it cannot wrap to ~2^64 and stop `total` from
+    /// counting the heap's free space.
+    #[test]
+    fn a_piece_given_back_twice_does_not_wrap_its_pool() {
+        let (pool, place) = (Pool::Diagnostics, Place::Pc);
+        let before = now().pools[pool as usize][place as usize];
+        piece(pool, place, 64 << 10);
+        piece_back(pool, place, 64 << 10);
+        piece_back(pool, place, 64 << 10);
+        let a = now();
+        assert_eq!(a.pools[pool as usize][place as usize], before);
+        assert!(a.total(place) < u64::MAX / 2);
     }
 }
