@@ -442,8 +442,24 @@ fn notify_done() {
     }
 }
 
-/// Waiting allowed per title frame, over all threads.
-const WAIT_BUDGET: Duration = Duration::from_millis(500);
+/// Waiting allowed per title frame, over all threads: the default, and
+/// `LARP_PIPELINE_WAIT_MS` (0 to 5000) to tune it. Lower values let a draw
+/// fall back or drop instead of stalling a frame for a pipeline still being
+/// made; higher values favour first-use completeness over frame time.
+const WAIT_BUDGET_MS: u64 = 500;
+
+fn wait_budget() -> Duration {
+    static BUDGET: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let asked = std::env::var("LARP_PIPELINE_WAIT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let ms = asked.unwrap_or(WAIT_BUDGET_MS).min(5000);
+        if asked.is_some_and(|ms| ms != ms.min(5000)) {
+            tracing::warn!(asked = asked.unwrap_or(0), ms, "pipeline waits: clamped to 5000 ms");
+        }
+        tracing::info!(ms, "pipeline waits: {ms} ms per frame (LARP_PIPELINE_WAIT_MS)");
+        Duration::from_millis(ms)
+    })
+}
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
@@ -1346,7 +1362,7 @@ fn run_with_frame_budget(
     }
 }
 
-/// Waits for `p` while frame `frame` has budget left ([`WAIT_BUDGET`]).
+/// Waits for `p` while frame `frame` has budget left ([`wait_budget`]).
 ///
 /// The frame's budget is one for all threads together: a thread that
 /// waits takes what is left of it and gives back what it did not use.
@@ -1360,7 +1376,7 @@ fn wait(p: &Pending, frame: u64) {
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
-    run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
+    run_with_frame_budget(&SPENT, wait_budget(), frame, |left| {
         #[cfg(feature = "diagnostics")]
         let started = Instant::now();
         // (A graphics pipeline takes a driver well under the budget mostly;

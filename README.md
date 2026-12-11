@@ -181,6 +181,17 @@ It writes `target\tracy-edition\vodka-tracy.exe` (and a short README). Put it be
 
 Useful switches: `LARP_TRACY_WAIT=10` waits at startup for the profiler; `LARP_TRACY_FINE=1` records the hottest per-draw and per-list-call zones (find spikes with it, measure fps without it). The recording has a frame mark at each present, plots for frame time, draws, submissions and copies, and zones for shader translation, pipeline creation, recording, mips, texture events, dstorage and the overlay. Measure with the normal release; use this edition to find where the time goes.
 
+## Frame-time tuning
+
+These are the first things to A/B when frame times or 1% lows are worse than expected:
+
+- `LARP_PIPELINE_WAIT_MS` (default `500`): the most a frame waits, across all threads, for pipelines still being made. `50` to `100` lets a draw fall back or drop instead of stalling the frame; raise it only if first-use completeness matters more than frame time.
+- `LARP_FRAME_SPIN_US` (default `1500`): the spin tail of a frame wait. On a CPU-bound PC, `0` to `500` leaves that core to the title's recording and compile threads; a longer tail wakes more precisely.
+- `LARP_SUBRENDER_WORKERS` (`5` to `8`): the title's recording threads. `5` or `6` on a 6-core/12-thread CPU often beats the default.
+- `LARP_PIPELINE_WORKERS` / `LARP_PRELOAD_THREADS`: background compile workers. Fewer leave more CPU for play; more shorten the menu hold.
+- `LARP_MIP_BIAS=auto` and `LARP_KEPT_MIPS_MB`: lower texture sampling and VRAM pressure at a small sharpness cost.
+- `LARP_DSTORAGE_CACHE_GB`: the zlib/BCPack decoded-result store. It saves decode CPU but reads more from disk; `0` disables it on a slow SATA drive.
+
 ## License and credits
 
 VODKA is licensed under **GPL-3.0-or-later**. Third-party source retains its upstream notices. Publish each binary release alongside equivalent access to the complete corresponding source for that exact build at no additional charge, including its build scripts, shader sources, and launcher sources when applicable. See [LICENSE](LICENSE) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6).

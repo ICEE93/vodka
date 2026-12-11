@@ -27,22 +27,39 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// Final spin-wait margin before a frame-wait deadline (`1.5 ms`), absorbing
 /// Windows `sleep()` timer overshoot (~0.5–1.5 ms) for smooth 30/40/60 FPS cap
 /// frame pacing.
-const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+/// The spin tail of a frame wait, `LARP_FRAME_SPIN_US` (0 to 5000), default
+/// 1500 us. A longer tail wakes more precisely; on a CPU-bound PC a shorter
+/// one leaves that core to the title's recording and compile threads.
+const SPIN_MARGIN_US: u64 = 1500;
+
+fn spin_margin() -> Duration {
+    static MARGIN: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        let asked = std::env::var("LARP_FRAME_SPIN_US").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let us = asked.unwrap_or(SPIN_MARGIN_US).min(5000);
+        if asked.is_some_and(|us| us != us.min(5000)) {
+            tracing::warn!(asked = asked.unwrap_or(0), us, "frame waits: spin clamped to 5000 us");
+        }
+        tracing::info!(us, "frame waits: {us} us spin tail (LARP_FRAME_SPIN_US)");
+        Duration::from_micros(us)
+    })
+}
 
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
-/// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
+/// [`spin_margin`] before the deadline and spins the remaining tail.
 fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
     if wait.is_zero() {
         return (Duration::ZERO, Duration::ZERO);
     }
-    if wait > SPIN_MARGIN {
-        (wait - SPIN_MARGIN, SPIN_MARGIN)
+    let margin = spin_margin();
+    if wait > margin {
+        (wait - margin, margin)
     } else {
         (Duration::ZERO, wait)
     }
 }
 
-/// Hybrid sleep + `SPIN_MARGIN` spin tail wait; returns immediately when
+/// Hybrid sleep + [`spin_margin`] spin tail wait; returns immediately when
 /// `wait` is zero.
 fn sleep_then_spin(wait: Duration) {
     if wait.is_zero() {
