@@ -15,7 +15,7 @@
 //! holds its heap (`crate::poolheap::hold`), so a heap goes with the last
 //! copy in it, after the card is done with that copy. A copy larger than
 //! [`LARGEST`] is committed as before, and so is one whose heap or placement
-//! the host refuses.
+//! the host refuses, or whose heap the card's budget refuses.
 //!
 //! **What heaps keep.** A copy that lives on keeps its whole heap, with the
 //! ranges of copies gone before it. So the bytes of the copies alive
@@ -38,11 +38,12 @@
 //! smaller copies). The bound above holds for the spare too (an admission
 //! test, checked before each), and only one is kept: with the heap placed in,
 //! two heaps are pre-committed at most. A heap made after an owned copy's
-//! miss takes no budget, as when it was made inline; the others (the spare's
-//! refill included) are held against the card's budget for copies while they
-//! are made (`crate::cardmem::reserve`). Where the budget refuses the refill,
-//! none is made and a later copy falls back to committing on its own, as
-//! before, rather than pass the card's cap.
+//! miss takes no budget, as the commit it spares would take none; the others
+//! (the spare's refill included) are held against the card's budget for
+//! copies while they are made (`crate::cardmem::reserve`), and so is a heap
+//! made inline on the placing thread. Where the budget refuses, none is made
+//! and the copy falls back to committing on its own, as before, rather than
+//! pass the card's cap.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
@@ -162,6 +163,9 @@ struct Slabs<H> {
     /// heap made ahead was installed.
     missed_owned: bool,
     missed_uploaded: bool,
+    /// The card's room for copies, asked for a heap made inline (the tests
+    /// put a refusal or no figures there).
+    budget: fn() -> Budget,
 }
 
 /// Whose copy is placed: of memory the GPU owns (`Shadow::owned_copy`), or
@@ -173,13 +177,22 @@ pub(crate) enum CopyKind {
 }
 
 /// Whether a placement asks for a heap made ahead, and how: an owned copy's
-/// miss may skip a back-off for a refused budget (`ahead::want_now`): its heap
-/// takes no budget, as when it was made on the placing thread.
+/// miss may skip a back-off for a refused budget (`ahead::want_now`), its heap
+/// taking no budget, as the commit it spares would take none.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ask {
     No,
     Plain,
     Now,
+}
+
+/// What the card's room for copies said about a heap made inline: its bytes
+/// held while it is made (committed with it), no figures to go by, or refused
+/// (the copy commits on its own, as before).
+enum Budget {
+    Reserved(crate::cardmem::Reservation),
+    Unbudgeted,
+    Refused,
 }
 
 /// What a placement gave: the heap, the offset and the place to keep with
@@ -202,6 +215,7 @@ impl<H: Clone> Slabs<H> {
         early_asked: false,
         missed_owned: false,
         missed_uploaded: false,
+        budget: inline_budget,
     };
 
     /// Whether a heap may be made, by the copies alive and the heaps kept.
@@ -252,7 +266,9 @@ impl<H: Clone> Slabs<H> {
     /// here: a copy that does not fit the heap placed in goes to the heap
     /// made ahead, or, with none, is committed and asks for one (the heap
     /// placed in stays, for smaller copies). Without, a heap is made by
-    /// `make` when the last does not hold the copy, as before.
+    /// `make` when the last does not hold the copy, as before, held against
+    /// the card's room for copies while it is made; refused there, it is not
+    /// made and the copy is committed on its own.
     fn place(&mut self, size: u64, kind: CopyKind, make: impl FnOnce() -> Option<H>, ahead: bool) -> Placing<H> {
         let mut out = Placing { placed: None, gone: None, ask: Ask::No };
         if size == 0 || size > LARGEST {
@@ -322,11 +338,31 @@ impl<H: Clone> Slabs<H> {
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
             return out;
         }
+        // The card's room for copies is asked for the heap's bytes, as for a
+        // heap made ahead: refused, none is made and the copy commits on its
+        // own, as on the bound's refusal.
+        let held = match (self.budget)() {
+            Budget::Reserved(r) => Some(r),
+            Budget::Unbudgeted => None,
+            Budget::Refused => {
+                crate::ahead::count(if REFUSING.swap(true, Relaxed) {
+                    crate::ahead::counter::COPY_REFUSED_RETRIES
+                } else {
+                    crate::ahead::counter::COPY_REFUSED
+                });
+                return out;
+            }
+        };
         let Some(heap) = make() else { return out };
+        // (`held` is given back if the heap is made and not placed.)
         let Some((at, end)) = fit(0, bytes) else { return out };
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Book::new(counts);
         counts.live.fetch_add(bytes, Relaxed);
+        if let Some(r) = held {
+            r.commit();
+        }
+        REFUSING.store(false, Relaxed);
         let placed = Placed {
             book: Some(book.clone()),
             bytes,
@@ -338,6 +374,17 @@ impl<H: Clone> Slabs<H> {
         });
         out.placed = Some((heap, at, placed));
         out
+    }
+}
+
+/// Asks the card's room for copies for a heap made inline, as `make_ahead`
+/// asks for one made ahead. Without figures nothing is known or held: the
+/// heap is made as before.
+fn inline_budget() -> Budget {
+    match crate::cardmem::reserve(HEAP) {
+        crate::cardmem::Reserve::Granted(r) => Budget::Reserved(r),
+        crate::cardmem::Reserve::NoFigures => Budget::Unbudgeted,
+        crate::cardmem::Reserve::Refused => Budget::Refused,
     }
 }
 
@@ -369,9 +416,9 @@ pub(crate) fn place(size: u64, kind: CopyKind) -> Option<(ID3D12Heap, u64, Place
 }
 
 /// Why a heap is made ahead, and so whether it is held against the card's
-/// budget: a heap after an owned copy's miss is not (it was made on the
-/// placing thread with no budget before; a committed copy would take the
-/// same bytes); the others are, whole, while being made.
+/// budget: a heap after an owned copy's miss is not (a committed copy would
+/// take the same bytes with no budget check); the others are, whole, while
+/// being made.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Reason {
     OwnedMiss,
@@ -421,8 +468,8 @@ impl Reason {
     }
 }
 
-/// Set while the budget refuses heaps made ahead, so that a refusal is
-/// counted once (its retries apart).
+/// Set while the budget refuses a heap for copies, made ahead or inline, so
+/// that a refusal is counted once (its retries apart).
 static REFUSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// `crate::ahead`'s job: the next heap for copies, made ahead and installed
@@ -862,6 +909,43 @@ mod tests {
         let refused = slabs.place(LARGEST, CopyKind::Owned, || unreachable!(), false);
         assert!(refused.placed.is_none());
         assert_eq!(refused.gone, Some(2));
+    }
+
+    /// A heap made inline is asked for against the card's room for copies: a
+    /// refusal makes no heap, counts nothing and commits the copy as before;
+    /// with no figures the heap is made, as the ahead path keeps its own
+    /// budgetless path.
+    #[test]
+    fn a_refused_budget_makes_no_heap_inline() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, budget: || Budget::Refused, ..Slabs::EMPTY };
+        let refused = slabs.place(LARGEST, CopyKind::Owned, || unreachable!(), false);
+        assert!(refused.placed.is_none());
+        assert!(refused.gone.is_none());
+        assert_eq!(refused.ask, Ask::No);
+        assert!(slabs.now.is_none());
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
+        // No figures: the heap is made and counted, as before the reservation.
+        slabs.budget = || Budget::Unbudgeted;
+        let made = slabs.place(LARGEST, CopyKind::Owned, || Some(1), false);
+        assert_eq!(made.placed.as_ref().map(|p| (p.0, p.1)), Some((1, 0)));
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (LARGEST, HEAP));
+        // Fill the heap placed in, so that the next copy would need a new one.
+        let mut alive = vec![made.placed.unwrap().2];
+        while slabs.now.as_ref().is_some_and(|n| fit(n.next, LARGEST).is_some()) {
+            alive.push(slabs.place(LARGEST, CopyKind::Owned, || unreachable!(), false).placed.unwrap().2);
+        }
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (HEAP, HEAP));
+        // Refused with a heap placed in: it is handed back and charged out
+        // with its last copy, as on the bound's refusal.
+        slabs.budget = || Budget::Refused;
+        let refused = slabs.place(LARGEST, CopyKind::Owned, || unreachable!(), false);
+        assert!(refused.placed.is_none());
+        assert_eq!(refused.gone, Some(1));
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (HEAP, HEAP));
+        drop(refused);
+        drop(alive);
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
     }
 
     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
