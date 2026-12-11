@@ -8890,6 +8890,19 @@ impl Host {
         parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
         total: u64,
     ) -> Option<Vec<u8>> {
+        let _zone = larp_tracy::zone!("mips: a level read back");
+        self.read_now_many(&[ReadNow { texture, parts, total }])?.pop()
+    }
+
+    /// [`Host::read_now`] for several regions in one flight: each region's
+    /// copies ([`ReadNow`]) recorded in one list behind everything sent so
+    /// far, one fence and one wait, then each region's bytes split out of
+    /// the one read-back buffer client-side. The regions are packed in
+    /// order at `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT` boundaries
+    /// ([`read_region_spans`]); each footprint moves by its region's start.
+    /// None: no list, fence, event or buffer, or the copies could not run.
+    /// For `crate::mips::memory_start`, on the thread that asks.
+    pub(crate) fn read_now_many(&self, reads: &[ReadNow<'_>]) -> Option<Vec<Vec<u8>>> {
         struct Own {
             list: Prelude,
             fence: ID3D12Fence,
@@ -8899,7 +8912,10 @@ impl Host {
         // SAFETY: D3D12 objects and an event handle, used under the lock.
         unsafe impl Send for Own {}
         static OWN: Mutex<Option<Own>> = Mutex::new(None);
-        let _zone = larp_tracy::zone!("mips: a level read back");
+        if reads.is_empty() {
+            return Some(Vec::new());
+        }
+        let _zone = larp_tracy::zone!("mips: levels read back");
         let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
         if own.is_none() {
             let list = self.own_pair()?;
@@ -8911,28 +8927,36 @@ impl Host {
             };
         }
         let o = own.as_mut()?;
+        let totals: Vec<u64> = reads.iter().map(|read| read.total).collect();
+        let (spans, total) = read_region_spans(&totals);
         let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
         o.sent += 1;
         let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
-        // SAFETY: the list's last run was waited for under this lock; a live
-        // texture and buffer, footprints inside the buffer, subresources of
-        // the texture; the fence and the event are ours.
+        // SAFETY: the list's last run was waited for under this lock; live
+        // textures and a live buffer, footprints inside the buffer once
+        // moved by their region's start, subresources of the textures; the
+        // fence and the event are ours.
         let ran = unsafe {
             (|| -> windows::core::Result<()> {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
-                for (sub, footprint) in parts {
-                    let to = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::transmute_copy(&buffer),
-                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
-                    };
-                    let from = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::transmute_copy(texture),
-                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *sub },
-                    };
-                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                for (read, span) in reads.iter().zip(&spans) {
+                    let base = span.start as u64;
+                    for (sub, footprint) in read.parts {
+                        let mut moved = *footprint;
+                        moved.Offset += base;
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&buffer),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: moved },
+                        };
+                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(read.texture),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *sub },
+                        };
+                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    }
                 }
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
@@ -8941,12 +8965,12 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a mip level read back");
+                wait_card(event, "mip levels read back");
                 Ok(())
             })()
         };
         if let Err(e) = ran {
-            tracing::warn!(error = %e, "mips: a level could not be read back from the card");
+            tracing::warn!(error = %e, "mips: levels could not be read back from the card");
             return None;
         }
         let mut data = std::ptr::null_mut();
@@ -8957,7 +8981,8 @@ impl Host {
         // nothing written.
         unsafe {
             buffer.Map(0, Some(&raw const read), Some(&mut data)).ok()?;
-            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), total as usize).to_vec();
+            let all = std::slice::from_raw_parts(data.cast::<u8>(), total as usize);
+            let bytes = spans.iter().map(|span| all[span.clone()].to_vec()).collect();
             buffer.Unmap(0, Some(&raw const written));
             Some(bytes)
         }
@@ -13890,6 +13915,44 @@ fn map_upload(buffer: ID3D12Resource, size: u64) -> Option<(ID3D12Resource, *mut
     unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
     note_buffer("upload", &buffer, size);
     Some((buffer, data.cast()))
+}
+
+/// One region of a batched read ([`Host::read_now_many`]): subresources
+/// `parts` of `texture` packed in a buffer of `total` bytes.
+pub(crate) struct ReadNow<'a> {
+    pub texture: &'a ID3D12Resource,
+    pub parts: &'a [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    pub total: u64,
+}
+
+/// The span of each region in the one buffer of a batched read: the
+/// regions in order, each starting at a `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`
+/// boundary; and the buffer's bytes.
+fn read_region_spans(totals: &[u64]) -> (Vec<std::ops::Range<usize>>, u64) {
+    const PLACEMENT: u64 = 512;
+    let mut spans = Vec::with_capacity(totals.len());
+    let mut at = 0u64;
+    for &total in totals {
+        at = at.next_multiple_of(PLACEMENT);
+        let start = at;
+        at += total;
+        spans.push(start as usize..at as usize);
+    }
+    (spans, at)
+}
+
+#[cfg(test)]
+mod read_region_tests {
+    use super::read_region_spans;
+
+    #[test]
+    fn regions_pack_at_placement_boundaries_in_order() {
+        let (spans, total) = read_region_spans(&[512, 4, 1024]);
+        assert_eq!(spans, [0..512usize, 512..516, 1024..2048]);
+        assert_eq!(total, 2048);
+        assert_eq!(read_region_spans(&[0, 512]), (vec![0..0, 0..512], 512));
+        assert_eq!(read_region_spans(&[]), (Vec::new(), 0));
+    }
 }
 
 impl Host {

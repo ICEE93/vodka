@@ -2527,63 +2527,100 @@ pub(crate) fn sent(handle: u64) {
 /// None, with the premise said: not a live loaded handle, a texture with a
 /// resource object (its state is the title's lists'), a level not held.
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
+    level_images(handle, &[level]).pop().flatten()
+}
+
+/// [`level_image`] for several levels at once, in the order asked: their
+/// parts are read from the card in one flight ([`Host::read_now_many`]),
+/// with one fence wait, and each level's bytes are split out here
+/// (`Plan::parts`, unchanged). A level still waiting for its detile is
+/// waited for before any of the batch is read, as one level is.
+fn level_images(handle: u64, levels: &[u32]) -> Vec<Option<CpuImage>> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
     enum Got {
         Upload(ID3D12Resource, *const u8, Plan),
         Card(Arc<Hosted>, Plan),
         Wait(Arc<Landing>),
+        None,
     }
     let look = || with_mips(|m| {
-        let r = match record(m, handle) {
-            Ok(r) => r,
-            Err(kind) => {
-                premise(kind, || format!("level_image({handle:#x}, {level})"));
-                return None;
-            }
-        };
-        let texinfo = r.range.texinfo;
-        let Some(l) = r.loaded.as_ref() else {
-            premise(OTHER_KIND, || format!("level_image({handle:#x}, {level}) of a mip handle"));
-            return None;
-        };
-        if l.objects > 0 {
-            premise(READ_OBJECT, || {
-                format!("level {level} of loaded texture {texinfo:#x} (handle {handle:#x}) asked for: it has a resource object")
-            });
-            return None;
-        }
-        let Some((_, shape, hosted)) = r.shown.clone() else {
-            premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
-            return None;
-        };
-        if let Some(landing) = &l.landing {
-            return Some(Got::Wait(landing.clone()));
-        }
-        let Some(mut plan) = plan(&shape, &hosted, level) else {
-            premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
-            return None;
-        };
-        match &l.unsent {
-            Some(u) => {
-                if let Err(sub) = upload_footprints(&mut plan.parts, &u.copies) {
-                    premise(NOT_READ, || {
-                        format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
-                    });
-                    return None;
+        let mut got = Vec::with_capacity(levels.len());
+        for &level in levels {
+            let r = match record(m, handle) {
+                Ok(r) => r,
+                Err(kind) => {
+                    premise(kind, || format!("level_image({handle:#x}, {level})"));
+                    got.push(Got::None);
+                    continue;
                 }
-                // The clone keeps the mapping alive after the handles'
-                // lock is dropped; the bytes are packed outside it.
-                Some(Got::Upload(u.buffer.clone(), u.base, plan))
+            };
+            let texinfo = r.range.texinfo;
+            let Some(l) = r.loaded.as_ref() else {
+                premise(OTHER_KIND, || format!("level_image({handle:#x}, {level}) of a mip handle"));
+                got.push(Got::None);
+                continue;
+            };
+            if l.objects > 0 {
+                premise(READ_OBJECT, || {
+                    format!("level {level} of loaded texture {texinfo:#x} (handle {handle:#x}) asked for: it has a resource object")
+                });
+                got.push(Got::None);
+                continue;
             }
-            None if l.sent => Some(Got::Card(hosted, plan)),
-            None => {
-                premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"));
-                None
+            let Some((_, shape, hosted)) = r.shown.clone() else {
+                premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
+                got.push(Got::None);
+                continue;
+            };
+            if let Some(landing) = &l.landing {
+                got.push(Got::Wait(landing.clone()));
+                continue;
+            }
+            let Some(mut plan) = plan(&shape, &hosted, level) else {
+                premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
+                got.push(Got::None);
+                continue;
+            };
+            match &l.unsent {
+                Some(u) => {
+                    if let Err(sub) = upload_footprints(&mut plan.parts, &u.copies) {
+                        premise(NOT_READ, || {
+                            format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
+                        });
+                        got.push(Got::None);
+                        continue;
+                    }
+                    // The clone keeps the mapping alive after the handles'
+                    // lock is dropped; the bytes are packed outside it.
+                    got.push(Got::Upload(u.buffer.clone(), u.base, plan));
+                }
+                None if l.sent => got.push(Got::Card(hosted, plan)),
+                None => {
+                    premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"));
+                    got.push(Got::None);
+                }
             }
         }
+        got
     });
-    let (hosted, plan) = loop {
-        match look()? {
+    let got = loop {
+        let got = look();
+        let Some(landing) = got.iter().find_map(|got| match got {
+            Got::Wait(landing) => Some(landing.clone()),
+            _ => None,
+        }) else {
+            break got;
+        };
+        let began = std::time::Instant::now();
+        landing.wait();
+        add(LANDING_US, began.elapsed().as_micros() as u64);
+    };
+    let mut images: Vec<Option<CpuImage>> = vec![None; levels.len()];
+    let mut cards: Vec<(usize, Arc<Hosted>, Plan)> = Vec::new();
+    for (i, got) in got.into_iter().enumerate() {
+        match got {
+            // No waiting level is left: the loop above ends only without one.
+            Got::None | Got::Wait(_) => {}
             Got::Upload(buffer, base, plan) => {
                 // SAFETY: the cloned resource keeps the mapping alive even
                 // if the handle is sent or released meanwhile; the
@@ -2592,29 +2629,50 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                 let bytes = unsafe { tight_upload(base, &plan.parts, plan.rows, plan.row_bytes) };
                 drop(buffer);
                 add(IMAGES_UPLOAD, 1);
-                return Some(plan.image(bytes));
+                images[i] = Some(plan.image(bytes));
             }
-            Got::Card(hosted, plan) => break (hosted, plan),
-            Got::Wait(landing) => {
-                let began = std::time::Instant::now();
-                landing.wait();
-                add(LANDING_US, began.elapsed().as_micros() as u64);
-            }
+            Got::Card(hosted, plan) => cards.push((i, hosted, plan)),
         }
-    };
+    }
+    if cards.is_empty() {
+        return images;
+    }
     let began = std::time::Instant::now();
-    let read = crate::host::host()
-        .zip(hosted.made())
-        .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
-    add(WAIT_US, began.elapsed().as_micros() as u64);
-    let Some(bytes) = read else {
-        premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
-        return None;
+    let read = if let [(_, hosted, plan)] = cards.as_slice() {
+        // One level: the single-range read, as it always was.
+        crate::host::host()
+            .zip(hosted.made())
+            .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total))
+            .map(|bytes| vec![bytes])
+    } else {
+        (|| {
+            let host = crate::host::host()?;
+            let textures: Vec<&ID3D12Resource> =
+                cards.iter().map(|(_, hosted, _)| hosted.made()).collect::<Option<_>>()?;
+            let reads: Vec<crate::host::ReadNow<'_>> = textures
+                .iter()
+                .zip(&cards)
+                .map(|(texture, (_, _, plan))| crate::host::ReadNow { texture, parts: &plan.parts, total: plan.total })
+                .collect();
+            host.read_now_many(&reads)
+        })()
     };
-    add(IMAGES_CARD, 1);
-    // SAFETY: the read-back buffer's bytes hold each footprint.
-    let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
-    Some(plan.image(bytes))
+    add(WAIT_US, began.elapsed().as_micros() as u64);
+    let Some(reads) = read else {
+        for &(i, _, _) in &cards {
+            let level = levels[i];
+            premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
+        }
+        return images;
+    };
+    for ((i, _, plan), bytes) in cards.iter().zip(reads) {
+        // SAFETY: the read-back buffer's bytes hold each of this level's
+        // footprints.
+        let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
+        add(IMAGES_CARD, 1);
+        images[*i] = Some(plan.image(bytes));
+    }
+    images
 }
 
 /// Share the original row prefix if it covers the request (or the entire
@@ -2651,16 +2709,17 @@ pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
     let three_d = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
     let slices = if three_d { 1 } else { layout.slices };
     let mut tiled = vec![0u8; layout.size as usize];
-    for level in 0..layout.desc.mips.min(layout.mips.len() as u32) {
-        let mut image = None;
+    // The levels any slice of `len` begins in: their images in one read.
+    let levels: Vec<u32> = (0..layout.desc.mips.min(layout.mips.len() as u32))
+        .filter(|&level| (0..slices).any(|slice| place(&layout, level, slice).0 < len as u64))
+        .collect();
+    let images = level_images(handle, &levels);
+    for (&level, image) in levels.iter().zip(images) {
+        let i = image?;
         for slice in 0..slices {
             if place(&layout, level, slice).0 >= len as u64 {
                 continue;
             }
-            if image.is_none() {
-                image = Some(level_image(handle, level)?);
-            }
-            let i = image.as_ref()?;
             let slice_bytes = i.row_bytes as usize * i.rows as usize;
             let rows = if three_d { i.bytes.get(..) } else { i.bytes.get(slice as usize * slice_bytes..) };
             let put = rows.map(|rows| layout.tile(&mut tiled, level, slice, rows, i.row_bytes as usize, slice_bytes));
