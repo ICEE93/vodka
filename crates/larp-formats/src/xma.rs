@@ -326,11 +326,27 @@ struct Bits<'a> {
 
 impl Bits<'_> {
     fn peek32(&self) -> u32 {
-        let mut v = 0u64;
         let byte = self.pos / 8;
-        for i in 0..5 {
-            v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
-        }
+        // Assemble the same 40-bit window the padded loop below builds. When the
+        // whole window is in bounds, take it as one 4-byte little-endian load
+        // (`swap_bytes` restores the big-endian byte order the shift relies on)
+        // plus a single load for the 5th byte.
+        let v = if byte + 5 <= self.data.len() {
+            let w = u32::from_le_bytes([
+                self.data[byte],
+                self.data[byte + 1],
+                self.data[byte + 2],
+                self.data[byte + 3],
+            ]);
+            ((w.swap_bytes() as u64) << 8) | self.data[byte + 4] as u64
+        } else {
+            // Tail: zero-pad past `data.len()`, one byte at a time.
+            let mut v = 0u64;
+            for i in 0..5 {
+                v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
+            }
+            v
+        };
         (v << (24 + self.pos % 8) >> 32) as u32
     }
 
@@ -1492,6 +1508,38 @@ mod tests {
         assert_eq!(second.next, None);
         assert_eq!(scratch, [0, 32]);
         assert_eq!(scratch.capacity(), capacity);
+    }
+
+    #[test]
+    fn peek32_matches_zero_padded_byte_loop_across_tails() {
+        fn reference(data: &[u8], pos: usize) -> u32 {
+            let mut v = 0u64;
+            let byte = pos / 8;
+            for i in 0..5 {
+                v = v << 8 | *data.get(byte + i).unwrap_or(&0) as u64;
+            }
+            (v << (24 + pos % 8) >> 32) as u32
+        }
+
+        let patterns: [[u8; 8]; 2] = [
+            [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0xff, 0x00, 0x80, 0x7f, 0x01, 0xfe, 0xaa, 0x55],
+        ];
+        for pattern in patterns {
+            let mut data = pattern.to_vec();
+            data.extend((0..8).map(|i| (i as u8).wrapping_mul(53) | 1));
+            for len in 0..=data.len() {
+                let data = &data[..len];
+                for pos in 0..=(len + 6) * 8 {
+                    let bits = Bits { data, pos, end: len * 8 };
+                    assert_eq!(
+                        bits.peek32(),
+                        reference(data, pos),
+                        "len={len}, pos={pos}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
