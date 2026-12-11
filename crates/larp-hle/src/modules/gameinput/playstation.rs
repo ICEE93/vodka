@@ -946,10 +946,12 @@ pub(super) fn rumble_report_with_lightbar(
     lightbar: Option<[u8; 3]>,
 ) -> Vec<u8> {
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
-    let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
-        48
-    } else {
-        32
+    // A DualSense USB report ends at byte 48: the trigger blocks reach
+    // `common + 32`, so a device reporting fewer output bytes still needs the
+    // report grown rather than sliced past its end.
+    let min_usb = match pad {
+        Sony::DualSense => 48,
+        Sony::DualShock4 => 32,
     };
     let mut r = vec![0u8; if bluetooth { 78 } else { length.max(min_usb) }];
     // Where the part both transports share (flags, then the motors) starts.
@@ -2377,6 +2379,24 @@ mod tests {
         let r = rumble_report(Sony::DualShock4, false, 32, 0, 0, triggers);
         assert_eq!(r[1], 0x01);
         assert!(r[2..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn short_usb_dualsense_report_grows_for_trigger_effects() {
+        // A DualSense advertising only 32 output bytes: the left trigger block
+        // (common + 21..common + 32) would slice past the end of that report.
+        let triggers = Triggers {
+            left: [0x03, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+            right: [0u8; 11],
+        };
+        let r = rumble_report_with_lightbar(Sony::DualSense, false, 32, 0, 0, triggers, None);
+        assert_eq!(r.len(), 48);
+        assert_eq!(r[1], 0x03 | 0x08);
+        assert_eq!(&r[22..33], &triggers.left);
+        // Everything else stays zero-padded, so no stale heap bytes go out.
+        assert!(r[2..11].iter().all(|&b| b == 0));
+        assert!(r[11..22].iter().all(|&b| b == 0));
+        assert!(r[33..].iter().all(|&b| b == 0));
     }
 
     #[test]
