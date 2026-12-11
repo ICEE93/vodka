@@ -930,6 +930,15 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         }
         state.completing = true;
     }
+    // Only the call currently registered for `block` may publish or clean it
+    // up: a detached worker can outlive a cancelled call whose block the
+    // title has already reused for a new one.
+    if !lock(&CALLS)
+        .get(&(block as usize))
+        .is_some_and(|cur| Arc::ptr_eq(cur, &call))
+    {
+        return;
+    }
     // Read and retain before publishing: once the status is set (or `OP_CLEANUP`
     // runs), the title may free or reuse the block and close its queue handle (larp #5490).
     // SAFETY: a block in flight is valid; status stays `E_PENDING` until
@@ -974,6 +983,17 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
             Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
             _ => task.run(true),
         }
+    }
+}
+
+/// Completes `call` only while it is still registered for `block`; a worker
+/// whose call was cancelled and whose block was reused is dropped silently.
+fn complete_if_current(call: &Arc<Call>, block: *mut AsyncBlock, result: HRESULT, size: usize) {
+    let current = lock(&CALLS)
+        .get(&(block as usize))
+        .is_some_and(|registered| Arc::ptr_eq(registered, call));
+    if current {
+        complete_call(Arc::clone(call), block, result, size);
     }
 }
 
@@ -1132,52 +1152,88 @@ pub fn pending_with(
     work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
 ) -> HRESULT {
     type Data = Mutex<(Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>, Vec<u8>)>;
+
+    /// A temporary clone of the shared state behind a provider context.
+    fn state(ptr: *mut Data) -> Arc<Data> {
+        // SAFETY: `ptr` is an `Arc::into_raw` from `pending_with`; a clone
+        // keeps the state alive even if `OP_CLEANUP` drops the stored
+        // reference while a worker still holds one.
+        unsafe {
+            Arc::increment_strong_count(ptr);
+            Arc::from_raw(ptr)
+        }
+    }
+
     extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
         // SAFETY: the runtime passes valid provider data; the context is the
-        // boxed state until cleanup frees it.
+        // `Arc<Data>` from `pending_with`, alive while the call is registered.
         let data = unsafe { &*data };
-        let state = data.context.cast::<Data>();
+        let ptr = data.context.cast::<Data>();
         match op {
-            // SAFETY: boxed in `pending_with`; nothing runs after cleanup.
-            OP_CLEANUP => drop(unsafe { Box::from_raw(state) }),
-            OP_BEGIN => {
-                // SAFETY: as above; cleanup waits for completion.
-                let work = unsafe { &*state }.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-                let (block, state) = (data.block as usize, state as usize);
-                std::thread::spawn(move || {
-                    larp_tracy::thread_name("xasync: asynchronous work");
-                    // (Its completion can run the title's callback on this thread.)
-                    super::placement::title_thread();
-                    let result = work.map_or(Err(E_ABORT), |work| work());
-                    let (hr, len) = match &result {
-                        Ok(bytes) => (S_OK, bytes.len()),
-                        Err(hr) => (*hr, 0),
-                    };
-                    if let Ok(bytes) = result {
-                        // SAFETY: the call is pending, so its state lives.
-                        let state = unsafe { &*(state as *const Data) };
-                        state.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
-                    }
-                    XAsyncComplete(block as *mut AsyncBlock, hr, len);
-                });
+            OP_CLEANUP => {
+                // SAFETY: our one `Arc::into_raw` reference. A still-running
+                // worker holds its own clone, so its state stays alive.
+                let owned: Arc<Data> = unsafe { Arc::from_raw(ptr) };
+                drop(owned);
             }
-            // SAFETY: as above; the runtime checked the buffer's size.
-            OP_GET_RESULT => unsafe {
-                let state = (*state).lock().unwrap_or_else(|e| e.into_inner());
-                data.buffer
-                    .cast::<u8>()
-                    .copy_from(state.1.as_ptr(), state.1.len());
-            },
+            OP_BEGIN => {
+                let state = state(ptr);
+                let work = lock(&state).0.take();
+                // The call this begin belongs to; the worker re-checks it is
+                // still registered before publishing a late completion.
+                let Some(call) = call(data.block).filter(|c| c.context == ptr as usize) else {
+                    return S_OK;
+                };
+                let block = data.block as usize;
+                // Kept for the spawn-failure path below: the worker closure
+                // owns `call`, and completing must still be identity-guarded so
+                // a cancelled-and-reused block is never aborted.
+                let failed_call = Arc::clone(&call);
+                let spawned = std::thread::Builder::new()
+                    .name("xasync: asynchronous work".into())
+                    .spawn(move || {
+                        larp_tracy::thread_name("xasync: asynchronous work");
+                        // (Its completion can run the title's callback on this thread.)
+                        super::placement::title_thread();
+                        let result = work.map_or(Err(E_ABORT), |work| work());
+                        let (hr, len) = match &result {
+                            Ok(bytes) => (S_OK, bytes.len()),
+                            Err(hr) => (*hr, 0),
+                        };
+                        if let Ok(bytes) = result {
+                            lock(&state).1 = bytes;
+                        }
+                        complete_if_current(&call, block as *mut AsyncBlock, hr, len);
+                    });
+                if spawned.is_err() {
+                    // No worker started: fail the call so it still completes,
+                    // but only while it is still the call registered for this
+                    // block (a concurrent cancel may have reused the block).
+                    complete_if_current(&failed_call, block as *mut AsyncBlock, E_ABORT, 0);
+                }
+            }
+            OP_GET_RESULT => {
+                let state = state(ptr);
+                let state = lock(&state);
+                // SAFETY: as above; the runtime checked the buffer's size.
+                unsafe {
+                    data.buffer
+                        .cast::<u8>()
+                        .copy_from(state.1.as_ptr(), state.1.len());
+                }
+            }
             _ => {}
         }
         S_OK
     }
-    let state: Box<Data> = Box::new(Mutex::new((Some(Box::new(work)), Vec::new())));
-    let context = Box::into_raw(state);
+    let state: Arc<Data> = Arc::new(Mutex::new((Some(Box::new(work)), Vec::new())));
+    let context = Arc::into_raw(state) as *mut Data;
     let hr = XAsyncBegin(block, context.cast(), identity, std::ptr::null(), Some(provider));
     if hr < 0 {
-        // SAFETY: refused before the call existed; still ours.
-        drop(unsafe { Box::from_raw(context) });
+        // Refused before the call existed, so no cleanup will come.
+        // SAFETY: still our `Arc::into_raw` reference.
+        let context: Arc<Data> = unsafe { Arc::from_raw(context) };
+        drop(context);
     }
     hr
 }
@@ -1574,5 +1630,98 @@ mod tests {
             assert_eq!(hr, terminal, "round {round}: wait=true must never return E_PENDING");
         }
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn cancelled_pending_worker_cannot_touch_a_reused_block() {
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut block = Box::new(AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        });
+
+        let worker_started = Arc::clone(&started);
+        let worker_release = Arc::clone(&release);
+        assert_eq!(
+            pending_with(&mut *block, std::ptr::null(), move || {
+                worker_started.wait();
+                worker_release.wait();
+                let _ = done_tx.send(());
+                Ok(vec![1, 2, 3, 4])
+            }),
+            S_OK
+        );
+        // Let the worker take the work and block inside it.
+        started.wait();
+
+        // Cancel while the worker is blocked: the call is removed and its
+        // stored state cleaned up, but the worker still holds the work.
+        XAsyncCancel(&mut *block);
+        assert_eq!(XAsyncGetStatus(&mut *block, false), E_ABORT);
+
+        // Reuse the very same block for a new, already-finished call.
+        let identity = b"reused".as_ptr().cast::<c_void>();
+        assert_eq!(finished_with(&mut *block, identity, Ok(vec![0xab; 8])), S_OK);
+        let mut size = 0usize;
+        assert_eq!(XAsyncGetResultSize(&mut *block, &mut size), S_OK);
+        assert_eq!(size, 8);
+
+        // Release the stale worker; wait until it has run its completion path.
+        release.wait();
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        // The late completion must be dropped: the new call is untouched.
+        assert_eq!(XAsyncGetStatus(&mut *block, false), S_OK);
+        assert_eq!(XAsyncGetResultSize(&mut *block, &mut size), S_OK);
+        assert_eq!(size, 8, "stale worker must not republish the result size");
+        let mut used = 0usize;
+        let mut buffer = [0u8; 8];
+        assert_eq!(
+            XAsyncGetResult(&mut *block, identity, 8, buffer.as_mut_ptr().cast(), &mut used),
+            S_OK
+        );
+        assert_eq!(used, 8);
+        assert_eq!(buffer, [0xab; 8]);
+    }
+
+    #[test]
+    fn stale_completion_cannot_abort_call_that_reused_the_block() {
+        extern "system" fn noop_provider(_op: u32, _data: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+
+        let mut block = Box::new(AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        });
+        assert_eq!(
+            XAsyncBegin(&mut *block, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), Some(noop_provider)),
+            S_OK
+        );
+        // The call a would-be spawn-failure path holds on to.
+        let stale = call(&mut *block).expect("begin registered the call");
+
+        // A cancel removes the call from `CALLS` and frees the block for reuse.
+        XAsyncCancel(&mut *block);
+        assert_eq!(XAsyncGetStatus(&mut *block, false), E_ABORT);
+
+        let identity = b"reused".as_ptr().cast::<c_void>();
+        assert_eq!(finished_with(&mut *block, identity, Ok(vec![7u8; 3])), S_OK);
+
+        // Completing through the stale `Arc<Call>` must be identity-guarded:
+        // the reused call stays untouched instead of being aborted.
+        complete_if_current(&stale, &mut *block, E_ABORT, 0);
+
+        assert_eq!(XAsyncGetStatus(&mut *block, false), S_OK);
+        let mut size = 0usize;
+        assert_eq!(XAsyncGetResultSize(&mut *block, &mut size), S_OK);
+        assert_eq!(size, 3);
     }
 }
