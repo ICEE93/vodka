@@ -392,9 +392,10 @@ pub(crate) mod counter {
     pub(crate) const OWNED_COMMITTED: usize = 17;
     /// Heaps for copies made ahead, by why: at the start, early (the one
     /// placed in three quarters used), after a buffer object's copy missed,
-    /// after an owned copy missed; made inline (by a caller); refused by the
-    /// card's budget (times, and retries); not made for want of figures;
-    /// reservations given back; made but not wanted any more.
+    /// after an owned copy missed, the spare's refill (the spare was taken
+    /// up); made inline (by a caller); refused by the card's budget (times,
+    /// and retries); not made for want of figures; reservations given back;
+    /// made but not wanted any more.
     pub(crate) const COPY_HEAP_PREWARM: usize = 18;
     pub(crate) const COPY_HEAP_EARLY: usize = 19;
     pub(crate) const COPY_HEAP_UPLOADED_MISS: usize = 20;
@@ -412,7 +413,9 @@ pub(crate) mod counter {
     /// textures given a heap of their own (`crate::texheap`).
     pub(crate) const TEX_PAST_TARGET: usize = 29;
     pub(crate) const TEX_OWN_HEAP: usize = 30;
-    pub(crate) const COUNT: usize = 31;
+    /// The spare copy heap was taken up and a refill made.
+    pub(crate) const COPY_HEAP_SPARE: usize = 31;
+    pub(crate) const COUNT: usize = 32;
 }
 
 static COUNTS: [AtomicU64; counter::COUNT] = [const { AtomicU64::new(0) }; counter::COUNT];
@@ -492,7 +495,8 @@ pub(crate) fn line() {
          {}) inline {} own buffers {}; upload heaps ahead {} inline {} kept empty {} released {} (by the worker {}, \
          pending {} MB, trimmed {}); buffer-object copies placed {} committed {} (of them fallbacks {}, over 1 MiB {}); owned \
          copies placed {} committed {}; copy heaps made ahead: at the start {}, early {}, after a buffer object's miss \
-         {}, after an owned miss {}; inline {}, refused by the budget {} times ({} retries), not made for want of \
+         {}, after an owned miss {}, the spare refilled {}; inline {}, refused by the budget {} times ({} retries), not \
+         made for want of \
          figures {}, reservations given back {}, surplus {}; card copies committed {}; texture heaps per pool \
          {pools}{}, made past the target {}, of their own {}; the card's use {} MB of a target of {} MB; RAM {}; \
          jobs (runs/mean/most from ask to done): {jobs}",
@@ -502,8 +506,8 @@ pub(crate) fn line() {
         s(PENDING_RELEASE_MB), c(UPLOAD_TRIMMED),
         c(BO_PLACED), c(BO_COMMITTED), c(BO_FALLBACK), c(BO_LARGE), c(OWNED_PLACED), c(OWNED_COMMITTED),
         c(COPY_HEAP_PREWARM), c(COPY_HEAP_EARLY), c(COPY_HEAP_UPLOADED_MISS), c(COPY_HEAP_OWNED_MISS),
-        c(COPY_HEAP_INLINE), c(COPY_REFUSED), c(COPY_REFUSED_RETRIES), c(COPY_NO_FIGURES), c(COPY_CANCELLED),
-        c(COPY_HEAP_SURPLUS), c(CARD_COPY),
+        c(COPY_HEAP_SPARE), c(COPY_HEAP_INLINE), c(COPY_REFUSED), c(COPY_REFUSED_RETRIES), c(COPY_NO_FIGURES),
+        c(COPY_CANCELLED), c(COPY_HEAP_SURPLUS), c(CARD_COPY),
         if TEXTURE_SAMPLED.load(Acquire) { "" } else { " (not sampled yet)" },
         c(TEX_PAST_TARGET), c(TEX_OWN_HEAP), s(CARD_USED_MB), s(CARD_TARGET_MB),
         if RAM_OK.load(Relaxed) { "above its floor" } else { "below its floor" },

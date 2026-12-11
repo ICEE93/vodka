@@ -28,14 +28,21 @@
 //!
 //! **`LARP_COPIES_PLACED`.** Buffer objects' copies (`Shadow::uploaded_copy`)
 //! are placed here too, and no heap is made on the thread that places a copy:
-//! the next heap is made ahead by `crate::ahead`'s thread ([`make_ahead`]),
-//! asked for when the heap placed in is three quarters used, at the start,
-//! and by a copy that finds no room (it is committed, as before, and the heap
-//! placed in stays for smaller copies). The bound above holds for the heap
-//! made ahead too (an admission test, checked before each). A heap made after
-//! an owned copy's miss takes no budget, as when it was made inline; the
-//! others are held against the card's budget for copies while they are made
-//! (`crate::cardmem::reserve`).
+//! one spare heap is made ahead by `crate::ahead`'s thread ([`make_ahead`])
+//! and kept ready (the one in `Slabs::next`), so a copy that finds no room in the heap
+//! placed in takes the spare and asks for its refill (urgently, with
+//! `crate::ahead::want_now`) rather than making a heap on the placing thread.
+//! The spare is made at the start, when it is taken up, when the heap placed
+//! in is three quarters used, and by a copy that finds no room and no spare
+//! (that copy is committed, as before, and the heap placed in stays for
+//! smaller copies). The bound above holds for the spare too (an admission
+//! test, checked before each), and only one is kept: with the heap placed in,
+//! two heaps are pre-committed at most. A heap made after an owned copy's
+//! miss takes no budget, as when it was made inline; the others (the spare's
+//! refill included) are held against the card's budget for copies while they
+//! are made (`crate::cardmem::reserve`). Where the budget refuses the refill,
+//! none is made and a later copy falls back to committing on its own, as
+//! before, rather than pass the card's cap.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
@@ -302,7 +309,11 @@ impl<H: Clone> Slabs<H> {
             });
             self.early_asked = false;
             out.placed = Some((heap, at, placed));
-            out.ask = self.early_ask();
+            // The spare was taken up: ask for its refill at once (urgently),
+            // so that the next copy that finds no room takes a spare instead
+            // of committing on its own. Past the bound no refill is made; a
+            // miss then commits, as before.
+            out.ask = if self.may_grow() { Ask::Now } else { Ask::No };
             return out;
         }
         // The last heap is let go here: the copies in it hold it. Its book
@@ -367,6 +378,8 @@ enum Reason {
     UploadedMiss,
     Prewarm,
     Early,
+    /// The spare was taken up and none is ready: make the next one.
+    Spare,
 }
 
 impl<H: Clone> Slabs<H> {
@@ -374,7 +387,9 @@ impl<H: Clone> Slabs<H> {
     /// ahead; none past the bound of the heaps kept (the miss flags then
     /// cleared: no miss is left to exempt a heap later); none for an ask
     /// already answered (a heap installed and taken up since, the heap placed
-    /// in not yet three quarters used).
+    /// in not yet three quarters used). Otherwise the one spare is kept
+    /// filled: the heap placed in not yet three quarters used still asks for
+    /// its refill as `Spare`.
     fn wanted(&mut self) -> Option<Reason> {
         if self.next.is_some() {
             return None;
@@ -388,7 +403,7 @@ impl<H: Clone> Slabs<H> {
             _ if self.missed_uploaded => Some(Reason::UploadedMiss),
             None => Some(Reason::Prewarm),
             Some(n) if n.next * 4 > HEAP * 3 => Some(Reason::Early),
-            Some(_) => None,
+            Some(_) => Some(Reason::Spare),
         }
     }
 }
@@ -401,6 +416,7 @@ impl Reason {
             Reason::UploadedMiss => COPY_HEAP_UPLOADED_MISS,
             Reason::Prewarm => COPY_HEAP_PREWARM,
             Reason::Early => COPY_HEAP_EARLY,
+            Reason::Spare => COPY_HEAP_SPARE,
         }
     }
 }
@@ -410,13 +426,15 @@ impl Reason {
 static REFUSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// `crate::ahead`'s job: the next heap for copies, made ahead and installed
-/// as `next`, if one is still wanted and may be made.
+/// as `next` (the one spare), if one is still wanted and may be made.
 ///
-/// After a buffer object's copy missed, early, and at the start, a heap is
-/// held against the card's budget while it is made
-/// (`crate::cardmem::reserve`); a refusal waits but at the start, where the
-/// ask is let go. After an owned copy's miss, only the bound of the heaps
-/// kept applies, as before.
+/// After a buffer object's copy missed, early, at the start, and when the
+/// spare was taken up, a heap is held against the card's budget while it is
+/// made (`crate::cardmem::reserve`); a refusal waits after a miss and early
+/// on, but at the start and for the spare's refill the ask is let go (the
+/// next take or miss asks again, urgently), so a refused refill commits as
+/// before rather than pass the cap. After an owned copy's miss, only the
+/// bound of the heaps kept applies, as before.
 pub(crate) fn make_ahead() -> crate::ahead::Step {
     use crate::ahead::Step;
     use crate::cardmem::Reserve;
@@ -438,9 +456,10 @@ pub(crate) fn make_ahead() -> crate::ahead::Step {
     } else {
         // A refusal waits (the ask kept) after a miss and early on (`wanted` says early only
         // while the heap placed in is past three quarters, so the retries end with an install, a
-        // miss or the bound); at the start it is let go. Without figures nothing is waited for:
-        // the copies are committed as before, and the next miss asks again.
-        let wait = if reason == Reason::Prewarm { Step::Done } else { Step::Later };
+        // miss or the bound); at the start and for the spare's refill it is let go, the next take
+        // or miss asking again. Without figures nothing is waited for: the copies are committed
+        // as before, and the next miss asks again.
+        let wait = if matches!(reason, Reason::Prewarm | Reason::Spare) { Step::Done } else { Step::Later };
         match crate::cardmem::reserve(HEAP) {
             Reserve::Granted(r) => Some(r),
             Reserve::NoFigures => {
@@ -750,14 +769,46 @@ mod tests {
         // One ahead: none.
         install(&mut slabs, 1);
         assert_eq!(slabs.wanted(), None);
-        // Taken up: an ask queued meanwhile finds the heap barely used, and makes none.
+        // Taken up: an ask queued meanwhile finds the heap barely used, and asks for the spare's refill.
         let mut alive = vec![slabs.place(ALIGN, CopyKind::Owned, || unreachable!(), true).placed.unwrap().2];
-        assert_eq!(slabs.wanted(), None);
+        assert_eq!(slabs.wanted(), Some(Reason::Spare));
         // Three quarters on: early.
         while slabs.now.as_ref().is_some_and(|n| n.next * 4 <= HEAP * 3) {
             alive.push(slabs.place(LARGEST, CopyKind::Owned, || unreachable!(), true).placed.unwrap().2);
         }
         assert_eq!(slabs.wanted(), Some(Reason::Early));
+    }
+
+    /// The spare is taken up by a copy that finds no room (no heap is made on
+    /// the placing thread), and its refill is asked for urgently. Past the
+    /// bound of the heaps kept nothing is made, and a later miss asks nothing:
+    /// it commits, as the inline path did, rather than pass the cap. (The
+    /// card's own refusal, `crate::cardmem::reserve`, is not reachable from
+    /// here: `wanted` is the pure admission test in front of it.)
+    #[test]
+    fn taking_the_spare_asks_for_its_refill_but_not_past_the_bound() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, ..Slabs::EMPTY };
+        install(&mut slabs, 1);
+        assert_eq!(slabs.wanted(), None);
+        let mut alive = Vec::new();
+        let taken = slabs.place(LARGEST, CopyKind::Owned, || unreachable!(), true);
+        assert_eq!(taken.placed.as_ref().map(|p| (p.0, p.1)), Some((1, 0)));
+        assert_eq!(taken.ask, Ask::Now);
+        assert_eq!(slabs.wanted(), Some(Reason::Spare));
+        alive.push(taken.placed.unwrap().2);
+        // Fill the heap taken up, so that the next copy misses it.
+        while slabs.now.as_ref().is_some_and(|n| fit(n.next, LARGEST).is_some()) {
+            alive.push(slabs.place(LARGEST, CopyKind::Owned, || unreachable!(), true).placed.unwrap().2);
+        }
+        // Past the bound no refill is made and the miss asks nothing.
+        c.kept.store(4 * HEAP + SLACK, Relaxed);
+        assert_eq!(slabs.wanted(), None);
+        let miss = slabs.place(LARGEST, CopyKind::Owned, || unreachable!(), true);
+        assert!(miss.placed.is_none());
+        assert_eq!(miss.ask, Ask::No);
+        // The book this test keeps is put back for the leak.
+        c.kept.store(HEAP, Relaxed);
     }
 
     /// A miss past the bound of the heaps kept notes nothing: a later miss of the other kind gets
