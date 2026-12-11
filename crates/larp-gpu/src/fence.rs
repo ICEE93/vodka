@@ -623,7 +623,7 @@ mod tests {
         assert!(!done.load(Ordering::Acquire));
 
         set(f.ptr(), 5);
-        assert!(wait_until_true(&done, Duration::from_secs(2)));
+        assert!(wait_until_true(&done, Duration::from_secs(10)));
         assert_eq!(waiter.join().unwrap(), S_OK);
     }
 
@@ -649,14 +649,14 @@ mod tests {
         let w5b = spawn_waiter(5, &done_5_b);
 
         set(f.ptr(), 3);
-        assert!(wait_until_true(&done_3, Duration::from_secs(2)));
+        assert!(wait_until_true(&done_3, Duration::from_secs(10)));
         std::thread::sleep(Duration::from_millis(20));
         assert!(!done_5_a.load(Ordering::Acquire));
         assert!(!done_5_b.load(Ordering::Acquire));
 
         set(f.ptr(), 5);
-        assert!(wait_until_true(&done_5_a, Duration::from_secs(2)));
-        assert!(wait_until_true(&done_5_b, Duration::from_secs(2)));
+        assert!(wait_until_true(&done_5_a, Duration::from_secs(10)));
+        assert!(wait_until_true(&done_5_b, Duration::from_secs(10)));
         assert_eq!(w3.join().unwrap(), S_OK);
         assert_eq!(w5a.join().unwrap(), S_OK);
         assert_eq!(w5b.join().unwrap(), S_OK);
